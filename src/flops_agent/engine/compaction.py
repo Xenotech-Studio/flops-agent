@@ -49,7 +49,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, Union, cast
 from unicodedata import name
 
 from flops_agent.seams.compaction_store import CompactionRecord
@@ -858,33 +858,36 @@ def gather_recent_tool_results_for_reinject(
     if k <= 0 or budget_chars <= 0 or covers_exclusive_end <= 0:
         return []
     upper = min(int(covers_exclusive_end), len(messages))
+    iter_rev_fn = cast(
+        Optional[Callable[[int], Iterable[Tuple[int, Dict[str, Any]]]]],
+        getattr(messages, "iter_reversed_before", None),
+    )
+    rev_stream: Iterable[Tuple[int, Dict[str, Any]]] = (
+        iter_rev_fn(upper)
+        if callable(iter_rev_fn)
+        else ((i, messages[i]) for i in range(upper - 1, -1, -1))
+    )
+
     tc_lookup: Dict[str, Tuple[int, Dict[str, Any]]] = {}
-    for i in range(upper):
-        m = messages[i]
-        if not isinstance(m, dict) or m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— messages come from the caller's persistence layer; at runtime they may not actually be the declared Dict shape (legacy/malformed records)
-            continue
-        tcs = m.get("tool_calls")
+
+    def _record_assistant_tcs(idx: int, msg: Any) -> None:
+        if not isinstance(msg, dict):
+            return
+        msg_d = cast(Dict[str, Any], msg)
+        if msg_d.get("role") != "assistant":
+            return
+        tcs = msg_d.get("tool_calls")
         if not isinstance(tcs, list):
-            continue
-        tcs = cast(List[Any], tcs)
-        for tc in tcs:
+            return
+        for tc in cast(List[Any], tcs):
             if not isinstance(tc, dict):
                 continue
-            tc = cast(Dict[str, Any], tc)
-            tcid = tc.get("id")
-            if isinstance(tcid, str) and tcid:
-                tc_lookup[tcid] = (i, tc)
+            tc_d = cast(Dict[str, Any], tc)
+            tcid = tc_d.get("id")
+            if isinstance(tcid, str) and tcid and tcid not in tc_lookup:
+                tc_lookup[tcid] = (idx, tc_d)
 
-    picked: List[Tuple[int, str, str]] = []
-    used = 0
-    for i in range(upper - 1, -1, -1):
-        m = messages[i]
-        if not isinstance(m, dict) or m.get("role") != "tool":  # pyright: ignore[reportUnnecessaryIsInstance] —— messages come from the caller's persistence layer; at runtime they may not actually be the declared Dict shape (legacy/malformed records)
-            continue
-        text = config.tool_content_to_trimmed_str(m.get("content"))
-        if len(text.strip()) < 200:
-            continue
-        tcid = m.get("tool_call_id")
+    def _label_for(tcid: Any) -> str:
         tc_info = tc_lookup.get(tcid) if isinstance(tcid, str) else None
         if tc_info is not None:
             _, tc = tc_info
@@ -899,10 +902,72 @@ def gather_recent_tool_results_for_reinject(
                     args_raw = str(args_raw)
             if len(args_raw) > 240:
                 args_raw = args_raw[:240] + "..."
-            label = f"{name}({args_raw})"
-        else:
-            label = f"tool_call_id={tcid or '?'}"
+            return f"{name}({args_raw})"
+        return f"tool_call_id={tcid or '?'}"
 
+    # Collect up to k candidate tool results walking backward from upper - 1.
+    # Parent assistant tool_calls are resolved lazily via find_tool_call_message
+    # (or continuing the reverse scan) instead of scanning [0, upper) upfront.
+    candidates: List[Tuple[int, Any, str]] = []
+    min_seen: int = upper
+    for i, m in rev_stream:
+        min_seen = i
+        if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— runtime defense for legacy storage
+            continue
+        role = m.get("role")
+        if role == "assistant":
+            _record_assistant_tcs(i, m)
+            continue
+        if role != "tool":
+            continue
+        text = config.tool_content_to_trimmed_str(m.get("content"))
+        if len(text.strip()) < 200:
+            continue
+        candidates.append((i, m.get("tool_call_id"), text))
+        if len(candidates) >= k:
+            break
+
+    if not candidates:
+        return []
+
+    missing_tcids: set[str] = {
+        tcid for _, tcid, _ in candidates
+        if isinstance(tcid, str) and tcid and tcid not in tc_lookup
+    }
+    if missing_tcids:
+        finder = cast(
+            Optional[Callable[..., Any]],
+            getattr(messages, "find_tool_call_message", None),
+        )
+        if callable(finder):
+            for idx, tcid, _ in candidates:
+                if isinstance(tcid, str) and tcid in missing_tcids:
+                    found = finder(tcid, before_index=idx)
+                    if isinstance(found, tuple):
+                        pair = cast(Tuple[Any, ...], found)
+                        if len(pair) == 2:
+                            _record_assistant_tcs(int(pair[0]), pair[1])
+                            missing_tcids.discard(tcid)
+                    elif isinstance(found, dict):
+                        _record_assistant_tcs(-1, cast(Dict[str, Any], found))
+                        missing_tcids.discard(tcid)
+        if missing_tcids and min_seen > 0:
+            tail_rev: Iterable[Tuple[int, Dict[str, Any]]] = (
+                iter_rev_fn(min_seen)
+                if callable(iter_rev_fn)
+                else ((i, messages[i]) for i in range(min_seen - 1, -1, -1))
+            )
+            for i, m in tail_rev:
+                if isinstance(m, dict) and m.get("role") == "assistant":  # pyright: ignore[reportUnnecessaryIsInstance]
+                    _record_assistant_tcs(i, m)
+                    missing_tcids -= tc_lookup.keys()
+                    if not missing_tcids:
+                        break
+
+    picked: List[Tuple[int, str, str]] = []
+    used = 0
+    for i, tcid, text in candidates:
+        label = _label_for(tcid)
         item_size = len(label) + len(text) + 64
         if used + item_size > budget_chars:
             break

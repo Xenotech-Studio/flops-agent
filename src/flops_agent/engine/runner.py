@@ -1052,7 +1052,7 @@ class Runner:
             "content": json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result,
         })
         self.session.clear_pending_interaction()
-        self.runtime.clear_session_suspended(
+        await self.runtime.clear_session_suspended_async(
             self.session.session_id, owner_id=self.session.owner_id, reason="answered",
         )
         await self.persist()
