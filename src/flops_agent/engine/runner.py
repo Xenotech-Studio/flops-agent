@@ -50,7 +50,7 @@ import logging
 import time
 from datetime import datetime, timezone
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, cast, Set, Coroutine
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, MutableSequence, Optional, Sequence, cast, Set, Coroutine
 
 from flops_agent.entities import events as _ev
 from flops_agent.entities.contracts import (
@@ -97,7 +97,7 @@ SILENT_REPLY_REASONING_CUE = "Ok, now let me write the actual reply to the user.
 SILENT_REPLY_CONTENT_PREFIX = "Sure, "
 
 
-def _with_system(messages: List[Dict[str, Any]], text: str) -> List[Dict[str, Any]]:
+def _with_system(messages: Sequence[Dict[str, Any]], text: str) -> List[Dict[str, Any]]:
     """Return a **new list** with the system message prepended; the original history
     is untouched — identity is a wire-layer concern and shouldn't be written into
     persisted history.
@@ -183,7 +183,7 @@ class Runner:
     # ── Convenience accessors ─────────────────────────────────────────────────
 
     @property
-    def messages(self) -> List[Dict[str, Any]]:
+    def messages(self) -> MutableSequence[Dict[str, Any]]:
         """The session history. Appended to in place — assistant / tool turns go
         straight into the session."""
         return self.session.messages
@@ -832,7 +832,7 @@ class Runner:
             return resumed
         return StepPlan.call_llm()
 
-    def resume_dispatch_plan(self, messages: Optional[List[Dict[str, Any]]] = None) -> Optional[StepPlan]:
+    def resume_dispatch_plan(self, messages: Optional[Sequence[Dict[str, Any]]] = None) -> Optional[StepPlan]:
         """Resume dispatch after a restart: a previous process sent tool_calls out
         and didn't collect all the results -> dispatch that same batch again this
         step, without asking the model.
@@ -1244,7 +1244,7 @@ class Runner:
         Product layers override this to plug in their own compaction / trimming
         implementation; remember to offload heavy work to ``asyncio.to_thread``.
         """
-        return self.messages
+        return self.messages if isinstance(self.messages, list) else list(self.messages)
 
     async def build_request(self) -> Dict[str, Any]:
         """History + tools + identity -> LLM request parameters.

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 from typing_extensions import override
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, MutableSequence, Optional, Sequence, Tuple, cast
 
 
 class MessageNotFound(LookupError):
@@ -74,7 +74,7 @@ class Session:
         session_id: str,
         *,
         owner_id: str = "",
-        messages: Optional[List[Dict[str, Any]]] = None,
+        messages: Optional[MutableSequence[Dict[str, Any]]] = None,
         meta: Optional[Dict[str, Any]] = None,
         guard_user_message_loss: bool = False,
     ):
@@ -85,7 +85,7 @@ class Session:
         """
         self.session_id = session_id
         self.owner_id = owner_id
-        self.messages: List[Dict[str, Any]] = messages if messages is not None else []
+        self.messages: MutableSequence[Dict[str, Any]] = messages if messages is not None else []
         self.meta: Dict[str, Any] = meta or {}
         self.guard_user_message_loss = guard_user_message_loss
         self._renamed = False
@@ -97,10 +97,23 @@ class Session:
         value = message.get(self.external_id_field)
         return str(value) if value else None
 
-    def index_of(self, message_id: str) -> int:
-        """Return a message index or raise ``MessageNotFound``."""
-        for i, m in enumerate(self.messages):
+    def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
+        """Return a message by its stable id, or ``None`` if absent."""
+        if not message_id:
+            return None
+        for m in reversed(self.messages):
             if self.message_id(m) == message_id:
+                return m
+        return None
+
+    def contains_message(self, message_id: str) -> bool:
+        """Whether a message with ``message_id`` belongs to this session."""
+        return self.get_message(message_id) is not None
+
+    def index_of(self, message_id: str) -> int:
+        """Return a message index or raise ``MessageNotFound`` (scans newest-first)."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            if self.message_id(self.messages[i]) == message_id:
                 return i
         raise MessageNotFound(f"message {message_id!r} not in session {self.session_id!r}")
 
@@ -135,19 +148,24 @@ class Session:
         """Whether a message is an independent user-authored contribution."""
         return message.get("role") == "user" and not message.get(self.system_marker_field)
 
+    def _count_user_turns_from(self, idx: int) -> int:
+        """Count user-authored turns in ``messages[idx:]`` (override for indexed DB counts)."""
+        return sum(1 for m in self.messages[idx:] if self.is_user_turn(m))
+
     def _truncate(self, idx: int, message_id: str, consent: bool) -> int:
         """Apply a truncation after checking the configured consent guard."""
-        doomed = self.messages[idx:]
-        user_loss = sum(1 for m in doomed if self.is_user_turn(m))
+        total = len(self.messages)
+        dropped = max(0, total - idx)
+        user_loss = self._count_user_turns_from(idx) if dropped > 0 else 0
         if user_loss and not consent and self.guard_user_message_loss:
             raise TruncationNeedsConsent(
                 message_id=message_id,
-                dropped=len(doomed),
+                dropped=dropped,
                 dropped_user_messages=user_loss,
-                total=len(self.messages),
+                total=total,
             )
         del self.messages[idx:]
-        return len(doomed)
+        return dropped
 
     def truncate_after(self, message_id: str, *, consent: bool = False) -> int:
         """Discard history after a message while retaining its companions."""
@@ -202,19 +220,35 @@ class Session:
                     return None
         return None
 
-    def has_tool_call(self, tool_call_id: str) -> bool:
-        for msg in self.messages:
+    def find_tool_call(self, tool_call_id: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """Locate the newest assistant message issuing ``tool_call_id``."""
+        if not tool_call_id:
+            return None
+        for i in range(len(self.messages) - 1, -1, -1):
+            msg = self.messages[i]
             if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
                 for tc in cast(List[Any], msg["tool_calls"]):
                     if isinstance(tc, dict) and str(cast(Dict[str, Any], tc).get("id") or "") == tool_call_id:
-                        return True
-        return False
+                        return i, msg
+        return None
+
+    def has_tool_call(self, tool_call_id: str) -> bool:
+        return self.find_tool_call(tool_call_id) is not None
 
     def has_tool_result(self, tool_call_id: str) -> bool:
-        return any(
-            msg.get("role") == "tool" and str(msg.get("tool_call_id") or "") == tool_call_id
-            for msg in self.messages
-        )
+        if not tool_call_id:
+            return False
+        for msg in reversed(self.messages):
+            if msg.get("role") == "tool" and str(msg.get("tool_call_id") or "") == tool_call_id:
+                return True
+        return False
+
+    def has_any_tool_activity(self) -> bool:
+        """Whether history contains any tool call or tool result."""
+        for msg in reversed(self.messages):
+            if isinstance(msg, dict) and (msg.get("role") == "tool" or msg.get("tool_calls")):  # pyright: ignore[reportUnnecessaryIsInstance]
+                return True
+        return False
 
     @property
     def opened_packages(self) -> List[str]:
@@ -259,7 +293,7 @@ class Session:
     @classmethod
     def opened_packages_from_history(
         cls,
-        messages: List[Dict[str, Any]],
+        messages: Sequence[Dict[str, Any]],
         *,
         open_action_name: Optional[str] = None,
         close_action_name: Optional[str] = None,
@@ -324,23 +358,44 @@ class Session:
         content = message.get("content")
         return content[:50] if isinstance(content, str) else ""
 
+    def last_user_turn_index(self) -> Optional[int]:
+        """Index of the newest independent user turn, or ``None`` if none exists."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            if self.is_user_turn(self.messages[i]):
+                return i
+        return None
+
     def rewind_to_user_turn(self, index: int, *, consent: bool = False) -> int:
         """Retain a selected user turn and its companions; truncate later history."""
-        turns = self.user_turns()
-        if not turns or not (-len(turns) <= index < len(turns)):
-            raise MessageNotFound(f"user turn #{index} not found (have {len(turns)})")
-        keep = turns[index]
+        if index == -1:
+            target = self.last_user_turn_index()
+            if target is None:
+                raise MessageNotFound("user turn #-1 not found (have 0)")
+        else:
+            turns = self.user_turns()
+            if not turns or not (-len(turns) <= index < len(turns)):
+                raise MessageNotFound(f"user turn #{index} not found (have {len(turns)})")
+            target = turns[index]
+        keep = target
         while keep + 1 < len(self.messages) and self.is_companion(self.messages[keep + 1]):
             keep += 1
-        anchor_id = self.message_id(self.messages[turns[index]]) or f"user_turn[{index}]"
+        anchor_id = self.message_id(self.messages[target]) or f"user_turn[{index}]"
         return self._truncate(keep + 1, anchor_id, consent)
+
+    def _is_first_user_turn(self) -> bool:
+        """Check whether history has exactly 1 user turn, stopping as soon as 2 are seen."""
+        seen = 0
+        for m in self.messages:
+            if self.is_user_turn(m):
+                seen += 1
+                if seen > 1:
+                    return False
+        return seen == 1
 
     def append(self, message: Dict[str, Any]) -> Dict[str, Any]:
         """Append a message and derive a title from the first user turn."""
         self.messages.append(message)
-        if self.is_user_turn(message) and sum(
-            1 for m in self.messages if self.is_user_turn(m)
-        ) == 1:
+        if self.is_user_turn(message) and self._is_first_user_turn():
             derived = self.derive_title(message)
             if derived:
                 self.title = derived

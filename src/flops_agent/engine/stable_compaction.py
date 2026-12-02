@@ -11,7 +11,7 @@ import json
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, fields, replace
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union, cast, overload
 
 from typing_extensions import override
 
@@ -84,7 +84,7 @@ SUMMARY_CHECKPOINT_LIMIT = 16
 _CHAIN_SEED = hashlib.sha256(b"flops-history-chain-v2").hexdigest()
 
 
-def history_digest(messages: List[Dict[str, Any]]) -> str:
+def history_digest(messages: Sequence[Dict[str, Any]]) -> str:
     """Version-1 digest. Key presence matters, so ``{"content": None}`` differs from ``{}``.
 
     Kept byte-for-byte: committed v1 generations and other stored identities
@@ -126,7 +126,7 @@ def _chain_step(previous: str, message: Dict[str, Any], identity_field: Optional
                           + bytes.fromhex(message_digest(message, identity_field))).hexdigest()
 
 
-def chain_digest(messages: List[Dict[str, Any]], start: int = 0, end: Optional[int] = None,
+def chain_digest(messages: Sequence[Dict[str, Any]], start: int = 0, end: Optional[int] = None,
                  *, seed: Optional[str] = None, identity_field: Optional[str] = None) -> str:
     """Resumable digest of ``messages[start:end]`` (v2 content, or v3 with ``identity_field``).
 
@@ -134,20 +134,21 @@ def chain_digest(messages: List[Dict[str, Any]], start: int = 0, end: Optional[i
     so a verified prefix digest can be extended without rehashing the prefix.
     """
     value = seed or _CHAIN_SEED
-    for message in messages[start:len(messages) if end is None else end]:
-        value = _chain_step(value, message, identity_field)
+    hi = len(messages) if end is None else min(end, len(messages))
+    for i in range(max(0, start), hi):
+        value = _chain_step(value, messages[i], identity_field)
     return value
 
 
-def chain_digests_at(messages: List[Dict[str, Any]], ends: List[int], *,
+def chain_digests_at(messages: Sequence[Dict[str, Any]], ends: List[int], *,
                      identity_field: Optional[str] = None) -> Dict[int, str]:
     """Prefix digests ``chain_digest(messages, 0, e)`` for every ``e`` in one pass."""
     wanted = sorted({e for e in ends if 0 <= e <= len(messages)})
     out: Dict[int, str] = {}
     value, position = _CHAIN_SEED, 0
     for end in wanted:
-        for message in messages[position:end]:
-            value = _chain_step(value, message, identity_field)
+        for i in range(position, end):
+            value = _chain_step(value, messages[i], identity_field)
         position = end
         out[end] = value
     return out
@@ -163,15 +164,18 @@ def identity_field_of(state: Dict[str, Any]) -> Optional[str]:
     return field
 
 
-def _require_identities(messages: List[Dict[str, Any]], end: int, identity_field: Optional[str]) -> None:
+def _require_identities(messages: Sequence[Dict[str, Any]], end: int, identity_field: Optional[str],
+                        *, start: int = 0) -> None:
     """A verified identity prefix must consist of committed (identified) messages."""
     if identity_field is None:
         return
-    if any(message_identity(m, identity_field) is None for m in messages[:end]):
-        raise ProjectionFailure("history_identity_incomplete")
+    hi = min(end, len(messages))
+    for i in range(max(0, start), hi):
+        if message_identity(messages[i], identity_field) is None:
+            raise ProjectionFailure("history_identity_incomplete")
 
 
-def history_digest_v2(messages: List[Dict[str, Any]]) -> str:
+def history_digest_v2(messages: Sequence[Dict[str, Any]]) -> str:
     return chain_digest(messages)
 
 
@@ -191,19 +195,20 @@ class HistoryVerdict:
     fallback: Optional[Dict[str, Any]] = None
 
 
-def _legacy_views(messages: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+def _legacy_views(messages: Sequence[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
     # v1 hashes were taken either from storage reloads (nullable columns present as
     # None) or from in-memory turns (keys absent); accept either uniform shape.
-    as_storage = [{**{key: None for key in _NULLABLE_DIGEST_KEYS}, **msg} for msg in messages]
-    stripped = [_canonical_message(msg) for msg in messages]
+    raw = list(messages)
+    as_storage = [{**{key: None for key in _NULLABLE_DIGEST_KEYS}, **msg} for msg in raw]
+    stripped = [_canonical_message(msg) for msg in raw]
     # Runner-built turns: a tool-call reply without text carries an explicit
     # ``content: None`` while the other nullable keys are absent.
     runner = [{**m, "content": None} if m.get("role") == "assistant" and m.get("tool_calls")
               and "content" not in m else m for m in stripped]
-    return [messages, as_storage, stripped, runner]
+    return [raw, as_storage, stripped, runner]
 
 
-def history_matches(state: Dict[str, Any], messages: List[Dict[str, Any]]) -> bool:
+def history_matches(state: Dict[str, Any], messages: Sequence[Dict[str, Any]]) -> bool:
     """Check the committed tail and its immediate predecessor."""
     count, start = int(state["boundary_count"]), int(state["tail_start"])
     if len(messages) < count or not 0 <= start <= count:
@@ -215,13 +220,14 @@ def history_matches(state: Dict[str, Any], messages: List[Dict[str, Any]]) -> bo
         last = state.get("prefix_last_message_sha256")
         return start == 0 or last is None or message_digest(messages[start - 1], field) == last
     expected = state["boundary_history_sha256"]
-    return any(history_digest(view[start:count]) == expected for view in _legacy_views(messages))
+    tail_slice = [messages[i] for i in range(start, count)]
+    return any(history_digest(view) == expected for view in _legacy_views(tail_slice))
 
 
-PrefixSource = Optional[Callable[[], List[Dict[str, Any]]]]
+PrefixSource = Optional[Callable[[], Sequence[Dict[str, Any]]]]
 
 
-def _full(messages: List[Dict[str, Any]], prefix_messages: PrefixSource) -> List[Dict[str, Any]]:
+def _full(messages: Sequence[Dict[str, Any]], prefix_messages: PrefixSource) -> Sequence[Dict[str, Any]]:
     """Fully prepared history (e.g. completely decrypted) for prefix digests."""
     full = prefix_messages() if prefix_messages is not None else messages
     if len(full) != len(messages):
@@ -229,12 +235,17 @@ def _full(messages: List[Dict[str, Any]], prefix_messages: PrefixSource) -> List
     return full
 
 
-def check_history(state: Dict[str, Any], messages: List[Dict[str, Any]], *,
-                  prefix_messages: PrefixSource = None) -> HistoryVerdict:
+def check_history(state: Dict[str, Any], messages: Sequence[Dict[str, Any]], *,
+                  prefix_messages: PrefixSource = None,
+                  prefix_verified: bool = False) -> HistoryVerdict:
     """Classify current history against ``state`` (see :class:`HistoryVerdict`).
 
     ``prefix_messages`` lazily supplies the same history with every message
     prepared (needed whenever a summary covers a prefix).
+    ``prefix_verified`` may be set to ``True`` only when the caller has already
+    authenticated the v3 identity prefix ``[0, tail_start)`` out-of-band (for
+    example via a database prefix-epoch check); the boundary predecessor and
+    active tail are still checked in full here.
     """
     legacy = state.get("history_digest_version") not in VERIFIED_DIGEST_VERSIONS
     start = int(state["tail_start"])
@@ -246,6 +257,10 @@ def check_history(state: Dict[str, Any], messages: List[Dict[str, Any]], *,
     if start == 0:
         return HistoryVerdict("match" if matches else "tail_rewritten", legacy)
     field = identity_field_of(state)
+    if prefix_verified and field is not None and len(messages) >= start:
+        last = state.get("prefix_last_message_sha256")
+        if last is None or message_digest(messages[start - 1], field) == last:
+            return HistoryVerdict("match" if matches else "tail_rewritten", legacy)
     # Identities live on the stored records themselves; no prepared copy is needed.
     full = messages if field is not None else _full(messages, prefix_messages)
     checkpoints = _checkpoints(state)
@@ -262,7 +277,7 @@ def check_history(state: Dict[str, Any], messages: List[Dict[str, Any]], *,
     return HistoryVerdict("prefix_changed", legacy)
 
 
-def _boundary_fields(messages: List[Dict[str, Any]], start: int, prefix_sha256: str,
+def _boundary_fields(messages: Sequence[Dict[str, Any]], start: int, prefix_sha256: str,
                      identity_field: Optional[str] = None) -> Dict[str, Any]:
     fields_: Dict[str, Any] = {
         "history_digest_version": IDENTITY_DIGEST_VERSION if identity_field else HISTORY_DIGEST_VERSION,
@@ -284,7 +299,7 @@ def _checkpoint(record: CompactionRecord, prefix_sha256: str) -> Dict[str, Any]:
             "prefix_sha256": prefix_sha256}
 
 
-def upgrade_legacy_state(state: Dict[str, Any], messages: List[Dict[str, Any]],
+def upgrade_legacy_state(state: Dict[str, Any], messages: Sequence[Dict[str, Any]],
                          active: Optional[CompactionRecord], *,
                          prefix_messages: PrefixSource = None) -> Dict[str, Any]:
     """Add v2 digests to a v1 generation that :func:`history_matches` just accepted.
@@ -309,7 +324,7 @@ def upgrade_legacy_state(state: Dict[str, Any], messages: List[Dict[str, Any]],
     return upgraded
 
 
-def adopt_identity(state: Dict[str, Any], messages: List[Dict[str, Any]], identity_field: str, *,
+def adopt_identity(state: Dict[str, Any], messages: Sequence[Dict[str, Any]], identity_field: str, *,
                    prefix_messages: PrefixSource = None) -> Dict[str, Any]:
     """Re-key a content-verified v2 generation onto persistence identities (v3).
 
@@ -345,7 +360,7 @@ def adopt_identity(state: Dict[str, Any], messages: List[Dict[str, Any]], identi
     return adopted
 
 
-def reanchor_state(state: Dict[str, Any], messages: List[Dict[str, Any]], *,
+def reanchor_state(state: Dict[str, Any], messages: Sequence[Dict[str, Any]], *,
                    reason: str = "history_rewritten") -> Dict[str, Any]:
     """New generation for a ``tail_rewritten`` verdict: same summary and boundary.
 
@@ -370,7 +385,7 @@ def reanchor_state(state: Dict[str, Any], messages: List[Dict[str, Any]], *,
     return new
 
 
-def rebase_state(config: ProjectionConfig, state: Dict[str, Any], messages: List[Dict[str, Any]],
+def rebase_state(config: ProjectionConfig, state: Dict[str, Any], messages: Sequence[Dict[str, Any]],
                  record: Optional[CompactionRecord], *, prefix_messages: PrefixSource = None,
                  reason: str = "summarized_history_rewritten") -> Dict[str, Any]:
     """New generation for a ``prefix_changed`` verdict.
@@ -395,7 +410,7 @@ def rebase_state(config: ProjectionConfig, state: Dict[str, Any], messages: List
         match = [cp for cp in kept if cp["summary_id"] == record.id and cp["prefix_sha256"] == prefix]
         if not match:
             raise ProjectionFailure("summary_checkpoint_mismatch")
-    tiers = config.compute_tool_tiers(full)
+    tiers = config.compute_tool_tiers(full, start=start)
     new: Dict[str, Any] = {**state, "generation": int(state["generation"]) + 1,
         "projection_id": uuid.uuid4().hex, "reason": reason,
         "active_summary_id": record.id if record else None, "tail_start": start,
@@ -412,10 +427,22 @@ class FrozenConfig(ProjectionConfig):
     tiers_by_identity: Optional[Dict[str, str]] = None
 
     @override
-    def compute_tool_tiers(self, messages: List[Dict[str, Any]]) -> Dict[int, str]:
+    def compute_tool_tiers(
+        self,
+        messages: Sequence[Dict[str, Any]],
+        *,
+        start: int = 0,
+        end: Optional[int] = None,
+    ) -> Dict[int, str]:
         frozen = self.tiers_by_identity or {}
-        return {i: frozen.get(tool_identity(i, msg), "full")
-                for i, msg in enumerate(messages) if msg.get("role") == "tool"}
+        lo = max(0, int(start))
+        hi = len(messages) if end is None else min(int(end), len(messages))
+        out: Dict[int, str] = {}
+        for i in range(lo, hi):
+            msg = messages[i]
+            if msg.get("role") == "tool":
+                out[i] = frozen.get(tool_identity(i, msg), "full")
+        return out
 
     @override
     def apply_image_recency_policy(self, llm_msgs: List[Dict[str, Any]], keep: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -439,7 +466,7 @@ def trace(state: Dict[str, Any]) -> Dict[str, Any]:
     return {key: state[key] for key in keys if key in state}
 
 
-def initial_state(config: ProjectionConfig, policy: CompactionPolicy, messages: List[Dict[str, Any]],
+def initial_state(config: ProjectionConfig, policy: CompactionPolicy, messages: Sequence[Dict[str, Any]],
                   active: Optional[CompactionRecord], *, format_metadata: FormatMetadata,
                   window_usable: int = 0, fixed_overhead_tokens: int = 0,
                   prefix_messages: PrefixSource = None,
@@ -454,7 +481,7 @@ def initial_state(config: ProjectionConfig, policy: CompactionPolicy, messages: 
         max_total_tokens=policy.verbatim_hard_max_tokens(window_usable),
         fixed_overhead_tokens=fixed_overhead_tokens)
     params = parameters(config, policy)
-    tiers = config.compute_tool_tiers(messages) if legacy else {}
+    tiers = config.compute_tool_tiers(messages, start=selected.tail_start) if legacy else {}
     state: Dict[str, Any] = {
         "schema_version": 1, "strategy_version": STRATEGY_VERSION,
         "generation": 0, "projection_id": uuid.uuid4().hex,
@@ -485,16 +512,53 @@ class StableProjection(ContextProjection):
     policy_trace: Optional[Dict[str, Any]] = None
 
 
-def validate_history(state: Dict[str, Any], messages: List[Dict[str, Any]], *,
-                     prefix_messages: PrefixSource = None) -> None:
+def validate_history(state: Dict[str, Any], messages: Sequence[Dict[str, Any]], *,
+                     prefix_messages: PrefixSource = None,
+                     prefix_verified: bool = False) -> None:
     """Require the committed prefix and tail to match the current history."""
-    if check_history(state, messages, prefix_messages=prefix_messages).status != "match":
+    if check_history(state, messages, prefix_messages=prefix_messages,
+                     prefix_verified=prefix_verified).status != "match":
         raise ProjectionFailure("history_changed_since_context_boundary")
 
 
 #: Turns one stored message into its prepared form (e.g. decrypts it). Must be pure:
 #: the same input always yields the same output, and the input is never modified.
 PrepareMessage = Callable[[Dict[str, Any]], Dict[str, Any]]
+
+
+class _LazyView(Sequence[Dict[str, Any]]):
+    """Zero-copy read view combining prepared entries with underlying raw sequence."""
+
+    __slots__ = ("_raw", "_prepared")
+
+    def __init__(self, raw: Sequence[Dict[str, Any]], prepared: Dict[int, Dict[str, Any]]) -> None:
+        self._raw = raw
+        self._prepared = prepared
+
+    @override
+    def __len__(self) -> int:
+        return len(self._raw)
+
+    @overload
+    def __getitem__(self, index: int) -> Dict[str, Any]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> List[Dict[str, Any]]: ...
+
+    @override
+    def __getitem__(self, index: Union[int, slice]) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self._raw))
+            return [self[i] for i in range(start, stop, step)]
+        n = len(self._raw)
+        if index < 0:
+            index += n
+        if index < 0 or index >= n:
+            raise IndexError("message index out of range")
+        hit = self._prepared.get(index)
+        if hit is not None:
+            return hit
+        return self._raw[index]
 
 
 class _LazyHistory:
@@ -507,29 +571,34 @@ class _LazyHistory:
     view lives for a single projection or plan call and is never shared.
     """
 
-    def __init__(self, messages: List[Dict[str, Any]], ready_from: int, prepare: PrepareMessage) -> None:
+    def __init__(self, messages: Sequence[Dict[str, Any]], ready_from: int, prepare: PrepareMessage) -> None:
         self.prepare = prepare
-        ready = max(0, min(int(ready_from), len(messages)))
+        n = len(messages)
+        ready = max(0, min(int(ready_from), n))
         # Tool-protocol alignment looks back from a leading tool result to the call that
         # issued it: keep that whole turn prepared so alignment never reads a sealed body.
-        while 0 < ready < len(messages) and messages[ready].get("role") == "tool":
+        while 0 < ready < n and messages[ready].get("role") == "tool":
             ready -= 1
         self.ready_from = ready
-        self.view: List[Dict[str, Any]] = list(messages)
-        for index in range(self.ready_from, len(messages)):
-            self.view[index] = prepare(messages[index])
         self._raw = messages
-        self._done: set[int] = set()
+        self._prepared: Dict[int, Dict[str, Any]] = {}
+        for index in range(self.ready_from, n):
+            self._prepared[index] = prepare(messages[index])
+        self.view: Sequence[Dict[str, Any]] = _LazyView(messages, self._prepared)
 
     def body(self, index: int) -> Dict[str, Any]:
-        if index >= self.ready_from or index in self._done:
-            return self.view[index]
-        self.view[index] = self.prepare(self._raw[index])
-        self._done.add(index)
-        return self.view[index]
+        n = len(self._raw)
+        if index < 0:
+            index += n
+        hit = self._prepared.get(index)
+        if hit is not None:
+            return hit
+        prepared = self.prepare(self._raw[index])
+        self._prepared[index] = prepared
+        return prepared
 
     def full(self) -> List[Dict[str, Any]]:
-        return [self.body(i) for i in range(len(self.view))]
+        return [self.body(i) for i in range(len(self._raw))]
 
     def tool_names(self, start: int, end: int) -> Dict[str, str]:
         """``tool_call_id -> name`` for tool results in ``[start, end)``.
@@ -539,35 +608,52 @@ class _LazyHistory:
         and stops once every needed id is resolved, so only an unresolvable id (a
         tool result whose call is missing or sealed in older history) reaches back.
         """
+        n = len(self._raw)
         needed: set[str] = set()
-        for index in range(max(0, start), min(end, len(self.view))):
+        for index in range(max(0, start), min(end, n)):
             message = self.view[index]
             tcid = message.get("tool_call_id") if message.get("role") == "tool" else None
-            if isinstance(tcid, str):
+            if isinstance(tcid, str) and tcid:
                 needed.add(tcid)
+        if not needed:
+            return {}
         names: Dict[str, str] = {}
-        for index in range(len(self.view) - 1, -1, -1):
-            if not needed:
-                break
-            if self.view[index].get("role") != "assistant":
-                continue
-            calls = self.body(index).get("tool_calls")
-            if not isinstance(calls, list):
-                continue
-            found: Dict[str, str] = {}
-            for call in cast(List[Any], calls):
-                if not isinstance(call, dict):
+
+        def _scan(hi_excl: int, lo_incl: int) -> None:
+            for index in range(hi_excl - 1, lo_incl - 1, -1):
+                if not needed:
+                    break
+                if self.view[index].get("role") != "assistant":
                     continue
-                call = cast(Dict[str, Any], call)
-                function_raw = call.get("function")
-                function: Dict[str, Any] = cast(Dict[str, Any], function_raw) if isinstance(function_raw, dict) else {}
-                tcid, name = call.get("id"), function.get("name")
-                if isinstance(tcid, str) and isinstance(name, str):
-                    found[tcid] = name
-            for tcid, name in found.items():
-                if tcid in needed:
-                    names[tcid] = name
-                    needed.discard(tcid)
+                calls = self.body(index).get("tool_calls")
+                if not isinstance(calls, list):
+                    continue
+                found: Dict[str, str] = {}
+                for call in cast(List[Any], calls):
+                    if not isinstance(call, dict):
+                        continue
+                    call = cast(Dict[str, Any], call)
+                    function_raw = call.get("function")
+                    function: Dict[str, Any] = cast(Dict[str, Any], function_raw) if isinstance(function_raw, dict) else {}
+                    tcid, name = call.get("id"), function.get("name")
+                    if isinstance(tcid, str) and isinstance(name, str):
+                        found[tcid] = name
+                for tcid, name in found.items():
+                    if tcid in needed:
+                        names[tcid] = name
+                        needed.discard(tcid)
+
+        _scan(n, self.ready_from)
+        if needed and self.ready_from > 0:
+            resolver = getattr(self._raw, "resolve_tool_names", None)
+            if callable(resolver):
+                resolved = cast(Dict[str, str], resolver(set(needed), max_index=self.ready_from))
+                for tcid, name in resolved.items():
+                    if tcid in needed:
+                        names[tcid] = name
+                        needed.discard(tcid)
+            else:
+                _scan(self.ready_from, 0)
         return names
 
     def reinject_item(self, config: ProjectionConfig, index: int) -> Optional[tuple[int, str, str]]:
@@ -580,15 +666,21 @@ class _LazyHistory:
         tcid = tool.get("tool_call_id")
         parent: Optional[Dict[str, Any]] = None
         if isinstance(tcid, str) and tcid:
-            for j in range(index - 1, -1, -1):
-                if self.view[j].get("role") != "assistant":
-                    continue
-                calls = self.body(j).get("tool_calls")
-                if isinstance(calls, list) and any(
-                        isinstance(c, dict) and cast(Dict[str, Any], c).get("id") == tcid
-                        for c in cast(List[Any], calls)):
-                    parent = self.body(j)
-                    break
+            finder = getattr(self._raw, "find_tool_call_message", None)
+            if callable(finder):
+                raw_parent = cast(Optional[Dict[str, Any]], finder(tcid, before_index=index))
+                if raw_parent is not None:
+                    parent = self.prepare(raw_parent)
+            else:
+                for j in range(index - 1, -1, -1):
+                    if self.view[j].get("role") != "assistant":
+                        continue
+                    calls = self.body(j).get("tool_calls")
+                    if isinstance(calls, list) and any(
+                            isinstance(c, dict) and cast(Dict[str, Any], c).get("id") == tcid
+                            for c in cast(List[Any], calls)):
+                        parent = self.body(j)
+                        break
         window = ([parent] if parent is not None else []) + [tool]
         item = gather_recent_tool_results_for_reinject(config, window, len(window), k=1, budget_chars=2**31 - 1)
         if not item or item[0][0] != len(window) - 1:
@@ -596,7 +688,41 @@ class _LazyHistory:
         return (index, item[0][1], item[0][2])
 
 
-def _expand(config: FrozenConfig, messages: List[Dict[str, Any]], start: int, end: int,
+def _reinject_item_direct(
+    config: ProjectionConfig,
+    messages: Sequence[Dict[str, Any]],
+    index: int,
+) -> Optional[tuple[int, str, str]]:
+    """Bounded single-index reinject restoration without scanning ``[0, index)`` when
+    ``messages`` provides ``find_tool_call_message`` or the parent call is nearby."""
+    tool = messages[index]
+    if tool.get("role") != "tool":
+        return None
+    tcid = tool.get("tool_call_id")
+    parent: Optional[Dict[str, Any]] = None
+    if isinstance(tcid, str) and tcid:
+        finder = getattr(messages, "find_tool_call_message", None)
+        if callable(finder):
+            parent = cast(Optional[Dict[str, Any]], finder(tcid, before_index=index))
+        else:
+            for j in range(index - 1, -1, -1):
+                m = messages[j]
+                if m.get("role") != "assistant":
+                    continue
+                calls = m.get("tool_calls")
+                if isinstance(calls, list) and any(
+                        isinstance(c, dict) and cast(Dict[str, Any], c).get("id") == tcid
+                        for c in cast(List[Any], calls)):
+                    parent = m
+                    break
+    window = ([parent] if parent is not None else []) + [tool]
+    item = gather_recent_tool_results_for_reinject(config, window, len(window), k=1, budget_chars=2**31 - 1)
+    if not item or item[0][0] != len(window) - 1:
+        return None
+    return (index, item[0][1], item[0][2])
+
+
+def _expand(config: FrozenConfig, messages: Sequence[Dict[str, Any]], start: int, end: int,
             boundary: int, fmt: FormatMetadata, *, summary_input: bool = False,
             hard_max_chars: int = 0, injection_chars: int = 0,
             lazy: Optional[_LazyHistory] = None) -> List[Dict[str, Any]]:
@@ -607,7 +733,7 @@ def _expand(config: FrozenConfig, messages: List[Dict[str, Any]], start: int, en
             raise ProjectionFailure("projection_window_not_prepared")
         messages = lazy.view
         names = lazy.tool_names(start, end)
-    tiers = cfg.compute_tool_tiers(messages)
+    tiers = cfg.compute_tool_tiers(messages, start=start, end=end)
     # Keep the existing user regime; only tool/image decisions become generation-scoped.
     override_ = cfg.latest_user_regime_b_override(messages, start, end, fmt, tool_tiers=tiers,
         inj_chars=injection_chars, overhead_chars=0, hard_max_chars=hard_max_chars)
@@ -624,10 +750,11 @@ def _expand(config: FrozenConfig, messages: List[Dict[str, Any]], start: int, en
     return old
 
 
-def project(config: ProjectionConfig, messages: List[Dict[str, Any]], active: Optional[CompactionRecord],
+def project(config: ProjectionConfig, messages: Sequence[Dict[str, Any]], active: Optional[CompactionRecord],
             state: Dict[str, Any], *, format_metadata: FormatMetadata, fixed_overhead_tokens: int = 0,
             check_history: bool = True, prefix_messages: PrefixSource = None,
-            prepare_message: Optional[PrepareMessage] = None) -> StableProjection:
+            prepare_message: Optional[PrepareMessage] = None,
+            prefix_verified: bool = False) -> StableProjection:
     """Wire projection of ``messages`` under the committed generation ``state``.
 
     Without ``prepare_message`` every message must already be prepared. With it,
@@ -639,18 +766,19 @@ def project(config: ProjectionConfig, messages: List[Dict[str, Any]], active: Op
     lazy = _LazyHistory(messages, start, prepare_message) if prepare_message is not None else None
     return _project(config, messages, active, state, format_metadata=format_metadata,
                     fixed_overhead_tokens=fixed_overhead_tokens, check_history=check_history,
-                    prefix_messages=prefix_messages, lazy=lazy)
+                    prefix_messages=prefix_messages, lazy=lazy, prefix_verified=prefix_verified)
 
 
-def _project(config: ProjectionConfig, messages: List[Dict[str, Any]], active: Optional[CompactionRecord],
+def _project(config: ProjectionConfig, messages: Sequence[Dict[str, Any]], active: Optional[CompactionRecord],
              state: Dict[str, Any], *, format_metadata: FormatMetadata, fixed_overhead_tokens: int,
              check_history: bool, prefix_messages: PrefixSource,
-             lazy: Optional[_LazyHistory]) -> StableProjection:
+             lazy: Optional[_LazyHistory], prefix_verified: bool = False) -> StableProjection:
     if lazy is not None:
         # Content digests (v1/v2) cover bodies across the boundary: prepare everything.
         messages = lazy.view if identity_field_of(state) is not None else lazy.full()
     if check_history:
-        validate_history(state, messages, prefix_messages=prefix_messages)
+        validate_history(state, messages, prefix_messages=prefix_messages,
+                         prefix_verified=prefix_verified)
     cfg = frozen_config(config, state)
     if (active.id if active else None) != state["active_summary_id"]:
         raise ProjectionFailure("torn_context_generation")
@@ -660,7 +788,11 @@ def _project(config: ProjectionConfig, messages: List[Dict[str, Any]], active: O
     summary = SUMMARY_SYSTEM_TAG + active.summary_text.strip() if active else ""
     prefix: List[Dict[str, Any]] = [{"role": "system", "content": summary}] if active else []
     picks: List[tuple[int, str, str]] = []
-    retained = {str(msg.get("tool_call_id")) for msg in messages[start:] if msg.get("role") == "tool"}
+    retained = {
+        str(messages[i].get("tool_call_id"))
+        for i in range(start, len(messages))
+        if messages[i].get("role") == "tool"
+    }
     for index in cast(List[int], state["reinject_indices"]):
         if index >= start or str(messages[index].get("tool_call_id")) in retained:
             continue
@@ -669,9 +801,9 @@ def _project(config: ProjectionConfig, messages: List[Dict[str, Any]], active: O
             if lazy_item is not None:
                 picks.append(lazy_item)
             continue
-        item = gather_recent_tool_results_for_reinject(cfg, messages, index + 1, k=1, budget_chars=2**31 - 1)
-        if item and item[0][0] == index:
-            picks.extend(item)
+        direct_item = _reinject_item_direct(cfg, messages, index)
+        if direct_item is not None:
+            picks.append(direct_item)
     reinject = format_reinject_system_content(picks) or ""
     if reinject:
         prefix.append({"role": "system", "content": reinject})
@@ -715,7 +847,7 @@ class BoundaryChoice:
 
 
 def choose_recent_boundary(config: ProjectionConfig, policy: CompactionPolicy,
-                           messages: List[Dict[str, Any]], previous_end: int, *,
+                           messages: Sequence[Dict[str, Any]], previous_end: int, *,
                            target_tokens: int, fixed_overhead_tokens: int,
                            format_metadata: FormatMetadata, fold_to_start: bool = False,
                            prepare_message: Optional[PrepareMessage] = None) -> BoundaryChoice:
@@ -728,7 +860,7 @@ def choose_recent_boundary(config: ProjectionConfig, policy: CompactionPolicy,
 
 
 def _choose_recent_boundary(config: ProjectionConfig, policy: CompactionPolicy,
-                            messages: List[Dict[str, Any]], previous_end: int, *,
+                            messages: Sequence[Dict[str, Any]], previous_end: int, *,
                             target_tokens: int, fixed_overhead_tokens: int,
                             format_metadata: FormatMetadata, fold_to_start: bool,
                             lazy: Optional[_LazyHistory]) -> BoundaryChoice:
@@ -768,7 +900,7 @@ def _choose_recent_boundary(config: ProjectionConfig, policy: CompactionPolicy,
     if start <= previous_end:
         raise ProjectionFailure("irreducible_tail_floor")
     aged = FrozenConfig(**{field.name: getattr(config, field.name) for field in fields(ProjectionConfig)},
-        tiers_by_identity={tool_identity(i, messages[i]): tier for i, tier in config.compute_tool_tiers(messages).items()})
+        tiers_by_identity={tool_identity(i, messages[i]): tier for i, tier in config.compute_tool_tiers(messages, start=previous_end).items()})
     reserve = summary_reserve_tokens(aged, policy)
     base = max(0, int(fixed_overhead_tokens)) + reserve
 
@@ -797,12 +929,13 @@ def _choose_recent_boundary(config: ProjectionConfig, policy: CompactionPolicy,
     return BoundaryChoice(chosen, start, chosen_tokens, start_tokens, reserve, "all_older_history_fits")
 
 
-def plan(config: ProjectionConfig, policy: CompactionPolicy, messages: List[Dict[str, Any]],
+def plan(config: ProjectionConfig, policy: CompactionPolicy, messages: Sequence[Dict[str, Any]],
          active: Optional[CompactionRecord], state: Dict[str, Any], *, format_metadata: FormatMetadata,
          window_usable: int, fixed_overhead_tokens: int, force: bool = False,
          send_safety_tokens: int = 0,
          prepare_message: Optional[PrepareMessage] = None,
-         budget: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+         budget: Optional[Dict[str, Any]] = None,
+         prefix_verified: bool = False) -> Optional[Dict[str, Any]]:
     """Decide whether to compact and where (see :func:`choose_recent_boundary`).
 
     ``target_tokens`` (window × ``min_window_fraction``) is a selection goal only.
@@ -819,7 +952,7 @@ def plan(config: ProjectionConfig, policy: CompactionPolicy, messages: List[Dict
             if prepare_message is not None else None)
     current = _project(config, messages, active, state, format_metadata=format_metadata,
                        fixed_overhead_tokens=fixed_overhead_tokens, check_history=True,
-                       prefix_messages=None, lazy=lazy)
+                       prefix_messages=None, lazy=lazy, prefix_verified=prefix_verified)
     trigger = policy.thresholds(window_usable)[0]
     target = policy.selection_target_tokens(window_usable)
     if budget is not None:
@@ -848,7 +981,7 @@ def plan(config: ProjectionConfig, policy: CompactionPolicy, messages: List[Dict
 
 
 def plan_exact_boundary(config: ProjectionConfig, policy: CompactionPolicy,
-                        messages: List[Dict[str, Any]], active: Optional[CompactionRecord],
+                        messages: Sequence[Dict[str, Any]], active: Optional[CompactionRecord],
                         state: Dict[str, Any], *, format_metadata: FormatMetadata,
                         window_usable: int, fixed_overhead_tokens: int,
                         exact_tail_start: int, send_safety_tokens: int = 0,
@@ -875,7 +1008,7 @@ def plan_exact_boundary(config: ProjectionConfig, policy: CompactionPolicy,
         raise ProjectionFailure("extreme_boundary_splits_tool_pair")
     target = policy.selection_target_tokens(window_usable)
     aged = FrozenConfig(**{field.name: getattr(config, field.name) for field in fields(ProjectionConfig)},
-        tiers_by_identity={tool_identity(i, messages[i]): tier for i, tier in config.compute_tool_tiers(messages).items()})
+        tiers_by_identity={tool_identity(i, messages[i]): tier for i, tier in config.compute_tool_tiers(messages, start=boundary).items()})
     tail = _expand(aged, messages, boundary, len(messages), len(messages),
                    format_metadata, hard_max_chars=policy.verbatim_hard_max_chars)
     tail_wire_tokens = _projection_wire_tokens(aged, tail)
@@ -890,7 +1023,7 @@ def plan_exact_boundary(config: ProjectionConfig, policy: CompactionPolicy,
             "minimum_tail_tokens": 0}
 
 
-def summary_history(config: ProjectionConfig, messages: List[Dict[str, Any]], state: Dict[str, Any],
+def summary_history(config: ProjectionConfig, messages: Sequence[Dict[str, Any]], state: Dict[str, Any],
                     plan_: Dict[str, Any], *, format_metadata: FormatMetadata) -> List[Dict[str, Any]]:
     """Return the complete, pre-generation-change history projection to summarize.
 
@@ -915,7 +1048,7 @@ def summary_transcript_from_history(previous_summary: str, history: List[Dict[st
     return json.dumps({"previous_summary": previous_summary, "new_history": history}, ensure_ascii=False)
 
 
-def summary_transcript(config: ProjectionConfig, messages: List[Dict[str, Any]], state: Dict[str, Any],
+def summary_transcript(config: ProjectionConfig, messages: Sequence[Dict[str, Any]], state: Dict[str, Any],
                        plan_: Dict[str, Any], *, format_metadata: FormatMetadata, max_chars: int = 0) -> str:
     """Compatibility wrapper returning the uncapped summary transcript.
 
@@ -1047,13 +1180,14 @@ def fold_summary_on_context_overflow(
     return run(previous_summary, history, 0)
 
 
-def next_generation(config: ProjectionConfig, policy: CompactionPolicy, messages: List[Dict[str, Any]],
+def next_generation(config: ProjectionConfig, policy: CompactionPolicy, messages: Sequence[Dict[str, Any]],
                     previous: Dict[str, Any], record: CompactionRecord, *, format_metadata: FormatMetadata,
                     target_tokens: int, fixed_overhead_tokens: int, minimum_tail_tokens: int = 0,
                     reason: str = "context_threshold", send_safety_tokens: int = 0,
                     baseline_tokens: Optional[int] = None,
                     prefix_messages: PrefixSource = None,
-                    budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    budget: Optional[Dict[str, Any]] = None,
+                    prefix_verified: bool = False) -> Dict[str, Any]:
     """Build the candidate generation for an already generated summary.
 
     Optional tool restorations are dropped (oldest first) until ``target_tokens`` is met.
@@ -1067,11 +1201,20 @@ def next_generation(config: ProjectionConfig, policy: CompactionPolicy, messages
     if start != record.covers_exclusive_end:
         raise ProjectionFailure("summary_splits_tool_pair")
     params = parameters(config, policy)
-    tiers = config.compute_tool_tiers(messages)
+    tiers = config.compute_tool_tiers(messages, start=start)
     previous_start = int(previous["tail_start"])
     field = identity_field_of(previous)
-    _require_identities(messages, start, field)
-    if previous.get("history_digest_version") in VERIFIED_DIGEST_VERSIONS and previous_start <= start:
+    can_extend_prefix = (
+        previous.get("history_digest_version") in VERIFIED_DIGEST_VERSIONS
+        and previous_start <= start
+    )
+    _require_identities(
+        messages,
+        start,
+        field,
+        start=previous_start if (prefix_verified and can_extend_prefix) else 0,
+    )
+    if can_extend_prefix:
         # The caller verified the previous prefix (history_matches/check_history), and
         # messages from the previous tail onward are prepared: extend, don't rehash.
         prefix = chain_digest(messages, previous_start, start, seed=previous["prefix_history_sha256"],
@@ -1091,7 +1234,11 @@ def next_generation(config: ProjectionConfig, policy: CompactionPolicy, messages
         "target_tokens": target_tokens, "reinject_indices": []}
     picks = gather_recent_tool_results_for_reinject(config, messages, start,
         k=policy.reinject_tool_results_count, budget_chars=policy.reinject_budget_chars)
-    retained = {str(msg.get("tool_call_id")) for msg in messages[start:] if msg.get("role") == "tool"}
+    retained = {
+        str(messages[i].get("tool_call_id"))
+        for i in range(start, len(messages))
+        if messages[i].get("role") == "tool"
+    }
     seen: set[str] = set(retained)
     # Keep at most one restoration for each call, entirely outside the tail.
     selected: List[int] = []

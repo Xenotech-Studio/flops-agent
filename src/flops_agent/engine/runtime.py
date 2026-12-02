@@ -31,7 +31,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Tuple, Type, Union, cast
+from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, MutableSequence, Optional, Tuple, Type, Union, cast
 
 from .execution import Coalescer, Run, RunPool, SessionRunActiveError
 from flops_agent.entities.query import Query
@@ -927,25 +927,26 @@ class Runtime:
         to wrap it in to_thread.
         """
         meta: Optional[Mapping[str, Any]] = None
-        messages: List[Dict[str, Any]] = []
+        messages: MutableSequence[Dict[str, Any]] = []
         exists = False
         if self.database is not None:
-            # Assembled from the protocol's **fine-grained** primitives, rather than
-            # requiring the backend to implement its own load_session. The fine
-            # granularity is deliberate: a backend only needs to implement a few small
-            # operations (read a slice of messages, append, replace by index), and the
-            # framework does the "assemble it into a conversation" work — which is the
-            # same for every product — exactly once.
             meta = self.database.load_meta(session_id, owner_id=owner_id, keys=keys)
-            # "Exists" can't be determined from meta alone: a conversation can perfectly
-            # well have messages while meta is empty (no title set yet, no device bound).
-            # Trusting meta alone would make those sessions come back empty on reload.
-            count = self.database.count_messages(session_id, owner_id=owner_id)
-            exists = meta is not None or count > 0
-            if exists:
-                messages = list(
-                    self.database.load_messages(session_id, owner_id=owner_id, keys=keys) or []
-                )
+            open_msgs = getattr(self.database, "open_session_messages", None)
+            if open_msgs is not None:
+                opened = cast(Optional[MutableSequence[Dict[str, Any]]], open_msgs(
+                    session_id, owner_id=owner_id, keys=keys, meta=meta
+                ))
+                messages = opened if opened is not None else []
+                exists = meta is not None or len(messages) > 0
+            else:
+                # "Exists" can't be determined from meta alone: a conversation can perfectly
+                # well have messages while meta is empty (no title set yet, no device bound).
+                count = self.database.count_messages(session_id, owner_id=owner_id)
+                exists = meta is not None or count > 0
+                if exists:
+                    messages = self.database.load_messages(
+                        session_id, owner_id=owner_id, keys=keys
+                    )
         if not exists:
             if not create_if_missing:
                 return None

@@ -49,7 +49,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union, cast
 from unicodedata import name
 
 from flops_agent.seams.compaction_store import CompactionRecord
@@ -138,7 +138,7 @@ def middle_omit_trim(s: str, max_chars: int) -> str:
     return s[:h] + _MIDDLE_OMIT_MARKER.format(n=omitted) + s[len(s) - t:]
 
 
-def adjust_tail_start_for_tool_protocol(messages: List[Dict[str, Any]], start_idx: int) -> int:
+def adjust_tail_start_for_tool_protocol(messages: Sequence[Dict[str, Any]], start_idx: int) -> int:
     """When the compaction/trim split point lands in the middle of a "tool turn", the tail would
     start with role=tool; OpenAI/Dashscope and similar APIs require a tool message to
     immediately follow the assistant message that issued its tool_calls. If the tail is
@@ -340,18 +340,22 @@ class ProjectionConfig:
 
     # ── Recency grading for tool results (shared table for read-time projection + compaction judgment) ──
 
-    def compute_tool_tiers(self, messages: List[Dict[str, Any]]) -> Dict[int, str]:
+    def compute_tool_tiers(
+        self, messages: Sequence[Dict[str, Any]], *, start: int = 0
+    ) -> Dict[int, str]:
         """Grade tool results by counting back from the tail: full (near-end, large budget) /
         std (middle, standard budget) / stub (old enough to collapse into a one-line
         placeholder). Returns an empty table when grading is disabled (everything is treated
-        as std)."""
+        as std). When ``start > 0``, stops at ``start`` — indices ``>= start`` receive the
+        exact same tiers without scanning earlier history."""
         if not self.proj_recency_grading_enabled:
             return {}
         full_n = self.proj_recent_tool_full_count
         stub_after = self.proj_tool_stub_after_count
         tiers: Dict[int, str] = {}
         seen = 0
-        for i in range(len(messages) - 1, -1, -1):
+        lo = max(0, int(start))
+        for i in range(len(messages) - 1, lo - 1, -1):
             m = messages[i]
             if not isinstance(m, dict) or m.get("role") != "tool":  # pyright: ignore[reportUnnecessaryIsInstance] —— messages come from the caller's persistence layer; at runtime they may not actually be the declared Dict shape (legacy/malformed records)
                 continue
@@ -556,7 +560,7 @@ class ProjectionConfig:
 
     def suffix_l1_totals(
         self,
-        messages: List[Dict[str, Any]],
+        messages: Sequence[Dict[str, Any]],
         format_metadata: FormatMetadata,
         *,
         tool_tiers: Optional[Dict[int, str]] = None,
@@ -579,7 +583,7 @@ class ProjectionConfig:
 
     def verbatim_slice_char_count(
         self,
-        messages: List[Dict[str, Any]],
+        messages: Sequence[Dict[str, Any]],
         start: int,
         end: int,
         format_metadata: FormatMetadata,
@@ -588,10 +592,11 @@ class ProjectionConfig:
         unit: str = "char",
     ) -> int:
         """Cumulative weight of messages[start:end) under the "sent to the primary model" measure."""
+        lo = max(0, start)
         if tool_tiers is None:
-            tool_tiers = self.compute_tool_tiers(messages)
+            tool_tiers = self.compute_tool_tiers(messages, start=lo)
         total = 0
-        for i in range(max(0, start), min(end, len(messages))):
+        for i in range(lo, min(end, len(messages))):
             m = messages[i]
             if isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— messages come from the caller's persistence layer; at runtime they may not actually be the declared Dict shape (legacy/malformed records)
                 total += self.projection_char_weight(m, format_metadata, tier=tool_tiers.get(i), unit=unit)
@@ -599,7 +604,7 @@ class ProjectionConfig:
 
     def latest_user_regime_b_override(
         self,
-        messages: List[Dict[str, Any]],
+        messages: Sequence[Dict[str, Any]],
         tail_start: int,
         end: int,
         format_metadata: FormatMetadata,
@@ -645,7 +650,7 @@ class ProjectionConfig:
 
     def tail_verbatim_constraints_met(
         self,
-        messages: List[Dict[str, Any]],
+        messages: Sequence[Dict[str, Any]],
         tail_start: int,
         format_metadata: FormatMetadata,
         *,
@@ -680,7 +685,7 @@ class ProjectionConfig:
 
     def expand_canonical_to_llm_messages(
         self,
-        messages: List[Dict[str, Any]],
+        messages: Sequence[Dict[str, Any]],
         *,
         start_idx: int = 0,
         end_idx: Optional[int] = None,
@@ -703,10 +708,11 @@ class ProjectionConfig:
         the "maximum fidelity, no projection compaction" full-export path.
         """
         fmt = format_metadata
+        lo = max(0, start_idx)
         if not grade:
             tool_tiers = {}
         elif tool_tiers is None:
-            tool_tiers = self.compute_tool_tiers(messages)
+            tool_tiers = self.compute_tool_tiers(messages, start=lo)
 
         def _user_budget(i: int) -> Optional[int]:
             if not grade or not self.user_msg_soft_trim_enabled:
@@ -716,28 +722,57 @@ class ProjectionConfig:
             return self.user_msg_soft_trim_max_chars
 
         end = len(messages) if end_idx is None else min(end_idx, len(messages))
-        # tool_call_id → tool name index: must scan the full messages list (a tool result in
-        # this window may reference an assistant tool_call from earlier), not just the window.
-        # ``tool_call_names`` (optional): the caller already resolved this map for the
-        # window's tool results, so older bodies need not be readable here.
+        # tool_call_id → tool name index: resolve only IDs actually referenced by tool
+        # results in [lo, end), scanning newest-first so aligned tails never touch older
+        # history unless a tool result's call lives before ``lo``.
         tc_id_to_name: Dict[str, str] = dict(tool_call_names) if tool_call_names is not None else {}
-        for _m in (messages if tool_call_names is None else []):
-            if not isinstance(_m, dict) or _m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— messages come from the caller's persistence layer; at runtime they may not actually be the declared Dict shape (legacy/malformed records)
-                continue
-            _tcs = _m.get("tool_calls")
-            if not isinstance(_tcs, list):
-                continue
-            _tcs = cast(List[Any], _tcs)
-            for _tc in _tcs:
-                if not isinstance(_tc, dict):
-                    continue
-                _tc = cast(Dict[str, Any], _tc)
-                _tcid = _tc.get("id")
-                _fn_raw = _tc.get("function")
-                _fn: Dict[str, Any] = cast(Dict[str, Any], _fn_raw) if isinstance(_fn_raw, dict) else {}
-                _name = _fn.get("name")
-                if isinstance(_tcid, str) and isinstance(_name, str):
-                    tc_id_to_name[_tcid] = _name
+        if tool_call_names is None:
+            needed: set[str] = set()
+            for idx in range(lo, end):
+                _m = messages[idx]
+                if isinstance(_m, dict) and _m.get("role") == "tool":  # pyright: ignore[reportUnnecessaryIsInstance]
+                    _tcid = _m.get("tool_call_id")
+                    if isinstance(_tcid, str) and _tcid:
+                        needed.add(_tcid)
+
+            def _scan_assistant_range(hi_excl: int, lo_incl: int) -> None:
+                for _i in range(hi_excl - 1, lo_incl - 1, -1):
+                    if not needed:
+                        break
+                    _m = messages[_i]
+                    if not isinstance(_m, dict) or _m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance]
+                        continue
+                    _tcs = _m.get("tool_calls")
+                    if not isinstance(_tcs, list):
+                        continue
+                    _found: Dict[str, str] = {}
+                    for _tc in cast(List[Any], _tcs):
+                        if not isinstance(_tc, dict):
+                            continue
+                        _tc = cast(Dict[str, Any], _tc)
+                        _tcid = _tc.get("id")
+                        _fn_raw = _tc.get("function")
+                        _fn: Dict[str, Any] = cast(Dict[str, Any], _fn_raw) if isinstance(_fn_raw, dict) else {}
+                        _name = _fn.get("name")
+                        if isinstance(_tcid, str) and isinstance(_name, str):
+                            _found[_tcid] = _name
+                    for _tcid, _name in _found.items():
+                        if _tcid in needed:
+                            tc_id_to_name[_tcid] = _name
+                            needed.discard(_tcid)
+
+            if needed:
+                _scan_assistant_range(len(messages), lo)
+            if needed and lo > 0:
+                resolver = getattr(messages, "resolve_tool_names", None)
+                if callable(resolver):
+                    resolved = cast(Dict[str, str], resolver(set(needed), max_index=lo))
+                    for _tcid, _name in resolved.items():
+                        if _tcid in needed:
+                            tc_id_to_name[_tcid] = _name
+                            needed.discard(_tcid)
+                else:
+                    _scan_assistant_range(lo, 0)
 
         out: List[Dict[str, Any]] = []
         for idx in range(max(0, start_idx), end):
@@ -809,7 +844,7 @@ SUMMARY_SYSTEM_TAG = (
 
 def gather_recent_tool_results_for_reinject(
     config: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     covers_exclusive_end: int,
     *,
     k: int,
@@ -893,7 +928,7 @@ def format_reinject_system_content(items: List[Tuple[int, str, str]]) -> Optiona
 
 def build_llm_messages_with_context_projection(
     config: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     active: Optional[CompactionRecord],
     *,
     format_metadata: FormatMetadata,
@@ -912,25 +947,21 @@ def build_llm_messages_with_context_projection(
     of :func:`repair_active`; callers should run repair first and persist/update active
     before calling this.
     """
-    tool_tiers = config.compute_tool_tiers(messages)
-
-    def _regime_b_overrides(t_start: int, inj_chars: int) -> Optional[Dict[int, int]]:
+    has_valid_active = (
+        active is not None
+        and bool(active.summary_text.strip())
+        and 0 <= active.covers_exclusive_end <= len(messages)
+    )
+    if not has_valid_active or active is None:
+        tool_tiers = config.compute_tool_tiers(messages)
         ov = config.latest_user_regime_b_override(
-            messages, t_start, len(messages), format_metadata,
-            tool_tiers=tool_tiers, inj_chars=inj_chars, overhead_chars=0,
+            messages, 0, len(messages), format_metadata,
+            tool_tiers=tool_tiers, inj_chars=0, overhead_chars=0,
             hard_max_chars=hard_max_chars,
         )
-        return {ov[0]: ov[1]} if ov is not None else None
-
-    if (
-        active is None
-        or not active.summary_text.strip()
-        or active.covers_exclusive_end < 0
-        or active.covers_exclusive_end > len(messages)
-    ):
         return config.expand_canonical_to_llm_messages(
             messages, format_metadata=format_metadata, tool_tiers=tool_tiers,
-            user_trim_overrides=_regime_b_overrides(0, 0),
+            user_trim_overrides={ov[0]: ov[1]} if ov is not None else None,
         )
 
     summary_text = active.summary_text.strip()
@@ -940,12 +971,18 @@ def build_llm_messages_with_context_projection(
         messages, min(active.covers_exclusive_end, max(0, tail_start))
         if tail_start is not None else active.covers_exclusive_end,
     )
+    tool_tiers = config.compute_tool_tiers(messages, start=tail_start)
+    ov = config.latest_user_regime_b_override(
+        messages, tail_start, len(messages), format_metadata,
+        tool_tiers=tool_tiers, inj_chars=len(SUMMARY_SYSTEM_TAG + summary_text),
+        overhead_chars=0, hard_max_chars=hard_max_chars,
+    )
     tail = config.expand_canonical_to_llm_messages(
         messages,
         start_idx=tail_start,
         format_metadata=format_metadata,
         tool_tiers=tool_tiers,
-        user_trim_overrides=_regime_b_overrides(tail_start, len(SUMMARY_SYSTEM_TAG + summary_text)),
+        user_trim_overrides={ov[0]: ov[1]} if ov is not None else None,
     )
     prefix_msgs: List[Dict[str, Any]] = [{"role": "system", "content": SUMMARY_SYSTEM_TAG + summary_text}]
 
@@ -1020,7 +1057,7 @@ def _projection_wire_tokens(config: ProjectionConfig, messages: List[Dict[str, A
 
 def build_context_projection(
     config: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     active: Optional[CompactionRecord],
     *,
     format_metadata: FormatMetadata,
@@ -1278,7 +1315,7 @@ DEFAULT_SUMMARIZER_SYSTEM_PROMPT = (
 )
 
 
-def serialize_messages_for_summary(config: ProjectionConfig, messages: List[Dict[str, Any]], start: int, end: int) -> str:
+def serialize_messages_for_summary(config: ProjectionConfig, messages: Sequence[Dict[str, Any]], start: int, end: int) -> str:
     """Half-open interval logic: [start, end), consistent with Python slicing. Tool lines
     use the same soft-trim as the primary model path."""
     lines: List[str] = []
@@ -1319,7 +1356,7 @@ def serialize_messages_for_summary(config: ProjectionConfig, messages: List[Dict
 
 def build_from_scratch_transcript(
     config: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     new_until: int,
     format_metadata: FormatMetadata,
     *,
@@ -1560,7 +1597,7 @@ class CompactionPolicy:
 def compute_ideal_covers_exclusive_end(
     policy: CompactionPolicy,
     estimator: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     min_c: int,
     max_c: int,
     format_metadata: FormatMetadata,
@@ -1647,7 +1684,7 @@ class CompactionPlan:
 def plan_new_compaction(
     policy: CompactionPolicy,
     estimator: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     active: Optional[CompactionRecord],
     format_metadata: FormatMetadata,
     *,
@@ -1718,7 +1755,7 @@ class RepairOutcome:
 def try_rehome_from_archive(
     policy: CompactionPolicy,
     estimator: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     archive: List[CompactionRecord],
     msg_len: int,
     format_metadata: FormatMetadata,
@@ -1755,7 +1792,7 @@ def try_rehome_from_archive(
 def repair_active(
     policy: CompactionPolicy,
     estimator: ProjectionConfig,
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     active: Optional[CompactionRecord],
     archive: List[CompactionRecord],
     format_metadata: FormatMetadata,

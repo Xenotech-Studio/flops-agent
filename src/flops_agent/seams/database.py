@@ -14,7 +14,7 @@ from a worker thread; direct ``*_sync`` helpers remain for scripts.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, Iterator, List, Mapping, MutableSequence, Optional, Protocol, runtime_checkable
 
 from flops_agent.entities.session import Session
 
@@ -137,6 +137,65 @@ class InMemoryDatabase:
     def count_messages(self, session_id: str, *, owner_id: str = "") -> int:
         return len(self._messages.get(session_id, []))
 
+    def load_tail(
+        self,
+        session_id: str,
+        limit: int,
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Explicit bounded tail read (at most ``limit`` newest messages)."""
+        if limit <= 0:
+            return []
+        msgs = self._messages.get(session_id, [])
+        return [dict(m) for m in msgs[-limit:]]
+
+    def load_message(
+        self,
+        session_id: str,
+        message_id: str,
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Explicit point lookup by stable message id."""
+        if not message_id:
+            return None
+        for m in reversed(self._messages.get(session_id, [])):
+            if m.get("_msg_id") == message_id or m.get("external_id") == message_id:
+                return dict(m)
+        return None
+
+    def iter_messages(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+        batch_size: int = 500,
+        start: int = 0,
+        end: Optional[int] = None,
+    ) -> Iterator[List[Dict[str, Any]]]:
+        """Explicit batched cold-path reader over ``[start, end)``."""
+        step = max(1, int(batch_size))
+        msgs = self._messages.get(session_id, [])
+        lo = max(0, int(start))
+        hi = len(msgs) if end is None else min(len(msgs), int(end))
+        for offset in range(lo, hi, step):
+            yield [dict(m) for m in msgs[offset : min(offset + step, hi)]]
+
+    def open_session_messages(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+        meta: Optional[Mapping[str, Any]] = None,
+    ) -> MutableSequence[Dict[str, Any]]:
+        """Open the message sequence backing a ``Session`` (lightweight/windowed when supported)."""
+        return [dict(m) for m in self._messages.get(session_id, [])]
+
     def append_messages(
         self,
         session_id: str,
@@ -203,7 +262,7 @@ def sync_session(database: Database, session: Session, *, keys: Optional[Mapping
     current = len(session.messages)
     if current > stored:
         database.append_messages(
-            session_id, session.messages[stored:], owner_id=owner, keys=keys
+            session_id, list(session.messages[stored:]), owner_id=owner, keys=keys
         )
         return current - stored
     if current < stored:
