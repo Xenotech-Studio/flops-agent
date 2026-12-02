@@ -936,15 +936,20 @@ def gather_recent_tool_results_for_reinject(
     }
     if missing_tcids:
         finder = cast(
-            Optional[Callable[..., Optional[Tuple[int, Dict[str, Any]]]]],
+            Optional[Callable[..., Any]],
             getattr(messages, "find_tool_call_message", None),
         )
         if callable(finder):
             for idx, tcid, _ in candidates:
                 if isinstance(tcid, str) and tcid in missing_tcids:
                     found = finder(tcid, before_index=idx)
-                    if found is not None:
-                        _record_assistant_tcs(int(found[0]), found[1])
+                    if isinstance(found, tuple):
+                        pair = cast(Tuple[Any, ...], found)
+                        if len(pair) == 2:
+                            _record_assistant_tcs(int(pair[0]), pair[1])
+                            missing_tcids.discard(tcid)
+                    elif isinstance(found, dict):
+                        _record_assistant_tcs(-1, cast(Dict[str, Any], found))
                         missing_tcids.discard(tcid)
         if missing_tcids and min_seen > 0:
             tail_rev: Iterable[Tuple[int, Dict[str, Any]]] = (
