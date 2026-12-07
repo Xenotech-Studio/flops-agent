@@ -17,8 +17,9 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from flops_agent import Query, Runner, Runtime, Session  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
+from flops_agent.engine.runtime import LLMStreamRetryPolicy  # noqa: E402
 from flops_agent.entities import events as ev  # noqa: E402
-from conftest import reasoning_chunk, text_chunk  # noqa: E402
+from conftest import finish_chunk, reasoning_chunk, text_chunk, tool_chunk  # noqa: E402
 
 
 def _run(coro):
@@ -150,6 +151,320 @@ def test_on_run_end_runs_after_finish_on_normal_completion():
         assert seen == [(RunStatus.FAILED, True)], seen   # only called after finish has landed the terminal state
     _run(go())
     print("test_on_run_end_runs_after_finish_on_normal_completion OK")
+
+
+def test_stream_acc_cleared_after_commit_before_post_tool_cancel():
+    """Once build_reply() commits the assistant turn to session, stream_acc must be None
+    so cancellation during on_step_end() or at loop()'s top-of-step stop_requested check
+    never sees a stale accumulator from the already-committed step."""
+    async def go():
+        # Path 1: hard cancel strikes during on_step_end() after tool execution finishes.
+        entered_step_end = asyncio.Event()
+        observed_hard = []
+
+        class ToolOnceLLM:
+            async def acompletion(self, **kw):
+                async def gen():
+                    yield reasoning_chunk("thinking step 1")
+                    yield tool_chunk("ping", {"x": 1}, cid="call_post_tool_hard")
+                    yield finish_chunk("tool_calls")
+                return gen()
+
+        class HardCancelRunner(Runner):
+            async def execute_tool(self, call, stream_sink=None):
+                return {"ok": True}
+
+            async def on_step_end(self):
+                entered_step_end.set()
+                await asyncio.sleep(10)
+
+            async def on_cancelled(self):
+                observed_hard.append(self.stream_acc)
+
+        runtime = Runtime(llm=ToolOnceLLM(), runner=HardCancelRunner)
+        run = runtime.start(Session("s_hard"), Query.text("q"))
+        await asyncio.wait_for(entered_step_end.wait(), 2.0)
+        await run.stop()
+        assert run.task is not None
+        run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+        assert observed_hard == [None], f"stale stream_acc leaked into on_cancelled: {observed_hard!r}"
+
+        # Path 2: soft stop requested while the last tool finishes -> loop() exits at top-of-step
+        # BEFORE the next run_step() resets per-step state.
+        observed_soft = []
+
+        class SoftStopRunner(Runner):
+            async def execute_tool(self, call, stream_sink=None):
+                await self.run.stop()
+                return {"ok": True}
+
+            async def on_cancelled(self):
+                observed_soft.append(self.stream_acc)
+
+        runtime2 = Runtime(llm=ToolOnceLLM(), runner=SoftStopRunner)
+        run2 = runtime2.start(Session("s_soft"), Query.text("q"))
+        async for _ in run2:
+            pass
+        assert run2.status is RunStatus.STOPPED
+        assert observed_soft == [None], f"stale stream_acc leaked on soft stop: {observed_soft!r}"
+    _run(go())
+    print("test_stream_acc_cleared_after_commit_before_post_tool_cancel OK")
+
+
+def test_stream_acc_preserved_when_cancelled_mid_stream():
+    """Mid-stream cancellation (before build_reply commits) must STILL expose stream_acc
+    to on_cancelled so interruption snapshots can capture uncommitted partial output."""
+    async def go():
+        captured = []
+
+        class R(Runner):
+            async def on_cancelled(self):
+                captured.append(self.stream_acc.text if self.stream_acc is not None else None)
+
+        runtime = Runtime(llm=SlowLLM(), runner=R)
+        run = runtime.start(Session("s_mid"), Query.text("q"))
+        await asyncio.sleep(0.12)
+        await run.stop()
+        assert run.task is not None
+        run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+        assert len(captured) == 1 and captured[0] is not None and "chunk0" in captured[0], captured
+    _run(go())
+    print("test_stream_acc_preserved_when_cancelled_mid_stream OK")
+
+
+def test_stream_acc_cleared_when_silent_reply_rescue_arms():
+    """If arm_reply_rescue() returns True without landing a turn, stream_acc must be cleared
+    so a stop arriving before the rescue step starts does not snapshot the discarded attempt."""
+    async def go():
+        observed = []
+
+        class ReasoningOnlyLLM:
+            async def acompletion(self, **kw):
+                async def gen():
+                    yield reasoning_chunk("silent thinking only")
+                    yield finish_chunk("stop")
+                return gen()
+
+        class RescueCancelRunner(Runner):
+            def arm_reply_rescue(self):
+                self.reply_rescue = {"applied": False}
+                return True
+
+            async def ending_after_step(self, step_completed):
+                await self.run.stop()
+                return await super().ending_after_step(step_completed)
+
+            async def on_cancelled(self):
+                observed.append(self.stream_acc)
+
+        runtime = Runtime(llm=ReasoningOnlyLLM(), runner=RescueCancelRunner)
+        run = runtime.start(Session("s_rescue"), Query.text("q"))
+        async for _ in run:
+            pass
+        assert run.status is RunStatus.STOPPED
+        assert observed == [None], observed
+    _run(go())
+    print("test_stream_acc_cleared_when_silent_reply_rescue_arms OK")
+
+
+def test_stream_acc_cleared_during_retry_backoff_cancel():
+    """When an LLM attempt fails mid-stream with partial text/tool_calls and enters retry
+    backoff, stream_acc must be cleared before retry emit/hook/sleep awaits so cancellation
+    during backoff never persists the discarded attempt."""
+    async def go():
+        entered_retry = asyncio.Event()
+        observed = []
+
+        class FlakyPartialLLM:
+            async def acompletion(self, **kw):
+                async def gen():
+                    yield text_chunk("partial failed text")
+                    yield tool_chunk("exec", {"cmd": "x"}, cid="call_failed_attempt")
+                    raise RuntimeError("transient disconnect")
+                return gen()
+
+        class RetryCancelRunner(Runner):
+            async def on_llm_stream_retry(self, attempt, exc, partial_text):
+                # Even BEFORE product hook runs, framework has already cleared stream_acc.
+                assert self.stream_acc is None, f"expected None in retry hook, got {self.stream_acc!r}"
+                entered_retry.set()
+
+            async def on_cancelled(self):
+                observed.append(self.stream_acc)
+
+        policy = LLMStreamRetryPolicy(
+            max_attempts=2,
+            backoffs=(5.0,),
+            is_retriable=lambda exc: isinstance(exc, RuntimeError),
+        )
+        runtime = Runtime(llm=FlakyPartialLLM(), runner=RetryCancelRunner, llm_stream_retry=policy)
+        run = runtime.start(Session("s_retry_cancel"), Query.text("q"))
+        await asyncio.wait_for(entered_retry.wait(), 2.0)
+        await run.stop()
+        assert run.task is not None
+        run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+        assert observed == [None], f"discarded retry attempt leaked stream_acc: {observed!r}"
+    _run(go())
+    print("test_stream_acc_cleared_during_retry_backoff_cancel OK")
+
+
+def test_stream_acc_cleared_when_steer_abandoned_and_stop_races():
+    """When pre-output steer abandons an attempt that already accumulated reasoning and a
+    stop/cancel wins before _accept_steer() builds a new request, on_cancelled must NOT
+    observe the abandoned reasoning in stream_acc."""
+    async def go():
+        saw_reasoning = asyncio.Event()
+        observed = []
+
+        class ReasoningStallLLM:
+            async def acompletion(self, **kw):
+                async def gen():
+                    yield reasoning_chunk("abandoned reasoning before steer")
+                    saw_reasoning.set()
+                    await asyncio.sleep(10)
+                return gen()
+
+        class SteerStopRunner(Runner):
+            async def _accept_steer(self):
+                # Simulate stop winning right as _accept_steer begins.
+                await self.run.stop()
+                await super()._accept_steer()
+
+            async def on_cancelled(self):
+                observed.append(
+                    self.stream_acc.reasoning if self.stream_acc is not None else None
+                )
+
+        runtime = Runtime(llm=ReasoningStallLLM(), runner=SteerStopRunner)
+        run = runtime.start(Session("s_steer_stop"), Query.text("q"))
+        await asyncio.wait_for(saw_reasoning.wait(), 2.0)
+        runtime.deliver("s_steer_stop", {"role": "user", "content": "steer msg"}, when="step")
+        await asyncio.wait_for(run.wait(), 2.0)
+        assert run.status is RunStatus.STOPPED
+        assert observed == [None], f"abandoned steer reasoning leaked into on_cancelled: {observed!r}"
+    _run(go())
+    print("test_stream_acc_cleared_when_steer_abandoned_and_stop_races OK")
+
+
+def test_dispatch_committed_count_advances_before_on_tool_result_and_clears_on_suspend():
+    """Framework contract: ``in_dispatch`` and ``dispatch_committed_count`` must advance
+    synchronously right after ``session.append(tool_msg)`` (BEFORE ``on_tool_result`` awaits)
+    so hard cancellation during post-tool hooks sees the exact already-committed count."""
+    async def go():
+        entered_on_tool_result = asyncio.Event()
+        observed = []
+
+        class TwoToolLLM:
+            async def acompletion(self, **kw):
+                async def gen():
+                    yield tool_chunk("t0", {"i": 0}, cid="call_0", index=0)
+                    yield tool_chunk("t1", {"i": 1}, cid="call_1", index=1)
+                    yield finish_chunk("tool_calls")
+                return gen()
+
+        class PostToolCancelRunner(Runner):
+            async def execute_tool(self, call, stream_sink=None):
+                return {"ok": call.id}
+
+            async def on_tool_result(self, call, result, index):
+                # Framework MUST already have advanced dispatch_committed_count to index + 1!
+                assert self.in_dispatch is True
+                assert self.dispatch_committed_count == index + 1
+                entered_on_tool_result.set()
+                await asyncio.sleep(10)
+
+            async def on_cancelled(self):
+                observed.append((self.stream_acc, self.in_dispatch, self.dispatch_committed_count))
+
+        runtime = Runtime(llm=TwoToolLLM(), runner=PostToolCancelRunner)
+        session = Session("s_post_tool_slot")
+        run = runtime.start(session, Query.text("q"))
+        await asyncio.wait_for(entered_on_tool_result.wait(), 2.0)
+        await run.stop()
+        assert run.task is not None
+        run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+        assert observed == [(None, True, 1)], f"expected (None, True, 1), got {observed!r}"
+        # Confirm tool 0 message was indeed already appended to session
+        tool_msgs = [m for m in session.messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1 and tool_msgs[0]["tool_call_id"] == "call_0"
+    _run(go())
+    print("test_dispatch_committed_count_advances_before_on_tool_result_and_clears_on_suspend OK")
+
+
+def test_settle_cancelled_prevents_reentry_after_on_cancelled_returns_and_allows_retry_if_interrupted():
+    """Framework contract: ``_settle_cancelled()`` must NOT re-enter ``on_cancelled()``
+    if a hard cancel strikes after ``on_cancelled()`` returned (e.g. during ``emit(Cancelled)``),
+    yet MUST re-enter if hard cancel interrupted *inside* ``on_cancelled()`` before it returned."""
+    async def go():
+        # Case 1: hard cancel strikes during emit(Cancelled) after on_cancelled() already returned.
+        in_emit_cancelled = asyncio.Event()
+        cancel_calls_1 = 0
+        emit_cancelled_attempts = 0
+
+        class EmitCancelRunner(Runner):
+            async def execute_tool(self, call, stream_sink=None):
+                await self.run.stop()
+                return {"ok": True}
+
+            async def on_cancelled(self):
+                nonlocal cancel_calls_1
+                cancel_calls_1 += 1
+
+            async def emit(self, event):
+                nonlocal emit_cancelled_attempts
+                if isinstance(event, ev.Cancelled):
+                    emit_cancelled_attempts += 1
+                    if emit_cancelled_attempts == 1:
+                        in_emit_cancelled.set()
+                        await asyncio.sleep(10)
+                await super().emit(event)
+
+        class OneToolLLM:
+            async def acompletion(self, **kw):
+                async def gen():
+                    yield tool_chunk("ping", {"x": 1}, cid="call_reentry_1")
+                    yield finish_chunk("tool_calls")
+                return gen()
+
+        rt1 = Runtime(llm=OneToolLLM(), runner=EmitCancelRunner)
+        run1 = rt1.start(Session("s_reentry_1"), Query.text("q"))
+        await asyncio.wait_for(in_emit_cancelled.wait(), 2.0)
+        assert run1.task is not None
+        run1.task.cancel()
+        await asyncio.gather(run1.task, return_exceptions=True)
+        assert cancel_calls_1 == 1, f"on_cancelled must not re-enter after returning: {cancel_calls_1}"
+
+        # Case 2: hard cancel strikes INSIDE on_cancelled() before it returns -> must re-enter to finish!
+        in_on_cancelled = asyncio.Event()
+        cancel_entries_2 = 0
+        cancel_completions_2 = 0
+
+        class MidOnCancelledRunner(Runner):
+            async def execute_tool(self, call, stream_sink=None):
+                await self.run.stop()
+                return {"ok": True}
+
+            async def on_cancelled(self):
+                nonlocal cancel_entries_2, cancel_completions_2
+                cancel_entries_2 += 1
+                if cancel_entries_2 == 1:
+                    in_on_cancelled.set()
+                    await asyncio.sleep(10)
+                cancel_completions_2 += 1
+
+        rt2 = Runtime(llm=OneToolLLM(), runner=MidOnCancelledRunner)
+        run2 = rt2.start(Session("s_reentry_2"), Query.text("q"))
+        await asyncio.wait_for(in_on_cancelled.wait(), 2.0)
+        assert run2.task is not None
+        run2.task.cancel()
+        await asyncio.gather(run2.task, return_exceptions=True)
+        assert cancel_entries_2 == 2 and cancel_completions_2 == 1, (cancel_entries_2, cancel_completions_2)
+    _run(go())
+    print("test_settle_cancelled_prevents_reentry_after_on_cancelled_returns_and_allows_retry_if_interrupted OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

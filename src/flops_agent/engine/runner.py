@@ -141,20 +141,33 @@ class Runner:
         self.usage: Optional[JSONMapping] = None
         self.tool_calls: List[ToolCall] = []
         self.stream_acc: Optional[StreamAccumulator] = None
-        """The live accumulator for this step's streaming attempt (set by
-        :meth:`stream_llm`, updated in place chunk by chunk).
+        """The live accumulator for this step's **uncommitted** streaming attempt
+        (set by :meth:`stream_llm`, updated in place chunk by chunk).
 
-        ``self.assistant_text`` / ``reasoning_text`` / ``tool_calls`` are only
-        committed from it once the stream **finishes normally** (see the end of
-        :meth:`stream_llm`) — if ``consume_stream`` returns ``False`` (interrupted)
-        or raises ``CancelledError``, that commit never happens and the three
-        fields stay at this step's reset values. If interruption / cancellation
-        cleanup needs to know "how much has been accumulated so far", read this
-        field (``.text`` / ``.reasoning`` / ``.tool_calls()``) instead of keeping a
-        second parallel accumulator in ``on_chunk`` — that's duplicated bookkeeping
-        maintained in two places that will eventually drift apart. Real incident:
-        the product layer once hand-rolled a whole separate accumulator just for
-        interruption snapshots."""
+        Contract (authoritative state for cancellation / failure cleanup):
+        - Non-``None`` **only** while an LLM attempt has not yet been committed
+          to :attr:`session` and has not been discarded.
+        - Cleared synchronously to ``None`` the instant the step's reply is
+          committed (``session.append(reply)``), when silent-reply rescue arms
+          without landing a turn, when a pre-output steer abandons the attempt,
+          when failure recovery replaces the request, or before retry backoff
+          begins.
+        - Preserved when ``consume_stream`` is interrupted mid-stream or raises
+          ``CancelledError`` / a non-retriable exception before commit, so
+          :meth:`on_cancelled` / :meth:`finalize` can snapshot uncommitted output."""
+        self.in_dispatch: bool = False
+        """``True`` strictly while this step has a committed assistant turn with
+        tool calls actively being prepared/executed, until the tool batch
+        finishes, ``prepare_dispatch`` returns empty, or the run suspends."""
+        self.dispatch_committed_count: int = 0
+        """Number of tool calls in the current dispatch batch whose tool message
+        has already been committed to :attr:`session`. Advances synchronously to
+        ``index + 1`` immediately after ``session.append(message)`` in
+        :meth:`handle_tool_call` (before ``emit(ToolResult)`` and
+        ``on_tool_result`` awaits), so cancellation during post-tool hooks never
+        re-emits a synthetic tool row for an already-committed slot."""
+        self._cancel_hook_completed: bool = False
+        self._cancelled_event_emitted: bool = False
         #: Resumed dispatch: the calls dispatched this step were already dispatched
         #: by a previous process; ``{tool_call_id: dispatch record}``.
         #: Empty = normal dispatch. See :meth:`resume_dispatch_plan`.
@@ -222,13 +235,12 @@ class Runner:
             if self.run.stop_requested:
                 # Explicit stop + hard cancel (product layer calls stop() then
                 # task.cancel(), without waiting for this step to finish): clean up
-                # the same way as the stop_requested path inside loop() — an
-                # interruption snapshot + a Cancelled event. Cancellation caused by
-                # shutdown (stop_requested not set) doesn't emit this: that's not
-                # "the user stopped it", it's "the process is going away".
+                # through the same single-completion settlement as _end_stopped().
+                # Cancellation caused by shutdown (stop_requested not set) doesn't
+                # emit this: that's not "the user stopped it", it's "the process
+                # is going away".
                 try:
-                    await self.on_cancelled()
-                    await self.emit(_ev.Cancelled())
+                    await self._settle_cancelled()
                 except Exception:
                     logger.exception("on_cancelled failed run=%s", self.run.id)
         except Exception as e:                      # noqa: BLE001 —— the final status must land on the Run
@@ -313,11 +325,26 @@ class Runner:
             return RunStatus.DONE
         return None
 
+    async def _settle_cancelled(self) -> None:
+        """Run :meth:`on_cancelled` and emit ``Cancelled`` at most once per run.
+
+        If a hard ``task.cancel()`` strikes *after* ``on_cancelled()`` already
+        returned (e.g. during ``emit(Cancelled)``), ``on_cancelled()`` is NOT
+        re-entered. If a hard cancel interrupts *inside* ``on_cancelled()``
+        before it finishes, ``drive()`` re-enters ``on_cancelled()`` so partial
+        persistence can complete cleanly.
+        """
+        if not self._cancel_hook_completed:
+            await self.on_cancelled()
+            self._cancel_hook_completed = True
+        if not self._cancelled_event_emitted:
+            await self.emit(_ev.Cancelled())
+            self._cancelled_event_emitted = True
+
     async def _end_stopped(self) -> RunStatus:
         """Shared cleanup for being stopped: interruption cleanup hook + Cancelled
         event -> STOPPED."""
-        await self.on_cancelled()
-        await self.emit(_ev.Cancelled())
+        await self._settle_cancelled()
         return RunStatus.STOPPED
 
     async def run_step(self) -> bool:
@@ -334,6 +361,8 @@ class Runner:
         self.tool_calls = []
         self.finish_reason = None
         self.stream_acc = None
+        self.in_dispatch = False
+        self.dispatch_committed_count = 0
 
         # This step's plan: normally call the LLM; on resume / bridging, dispatch
         # existing calls directly; can also just end here.
@@ -343,15 +372,27 @@ class Runner:
             return True
         if plan.skip_llm:
             self.tool_calls = list(plan.tool_calls)
+            if self.tool_calls:
+                self.in_dispatch = True
+                self.dispatch_committed_count = 0
         else:
             if not await self.stream_llm():
                 return False
             if self.arm_reply_rescue():
+                # Silent attempt is discarded without landing a reply; clear
+                # stream_acc before returning so a concurrent stop never snapshots it.
+                self.stream_acc = None
                 return True    # Silent step doesn't land an empty assistant turn; the next step resends with a nudge
             self.absorb_reply_rescue()
             reply = await self.build_reply()
             if reply is not None:
                 self.session.append(reply)
+            # The stream attempt is now committed (or intentionally skipped):
+            # release stream_acc and enter dispatch state synchronously with zero awaits.
+            self.stream_acc = None
+            if self.tool_calls:
+                self.in_dispatch = True
+                self.dispatch_committed_count = 0
 
         # The whole list can be rewritten before dispatch (insert / remove /
         # reorder); the granularity is the list, not a single call. Skipped when
@@ -364,12 +405,15 @@ class Runner:
             prepared = await self.prepare_dispatch(self.tool_calls)
             if prepared is not None:
                 self.tool_calls = list(prepared)
-            # Persist before dispatching, then record the dispatch: if the process
-            # dies during tool execution, resuming after restart relies on two
-            # things — the trailing assistant.tool_calls already being in history,
-            # and the store having a record of this batch.
-            await self.before_dispatch()
-            self.record_dispatches()
+            if not self.tool_calls:
+                self.in_dispatch = False
+            else:
+                # Persist before dispatching, then record the dispatch: if the process
+                # dies during tool execution, resuming after restart relies on two
+                # things — the trailing assistant.tool_calls already being in history,
+                # and the store having a record of this batch.
+                await self.before_dispatch()
+                self.record_dispatches()
 
         # Announce the whole batch of calls first (arguments are already
         # complete), then execute them one by one: the client gets the entire
@@ -381,7 +425,11 @@ class Runner:
             if self.run.stop_requested:
                 return False
             if not await self.handle_tool_call(index, call):
+                self.in_dispatch = False
                 return True                # Suspended: this run ends here, waiting to be resumed
+        # Tool batch has completely committed; clear in_dispatch synchronously
+        # before any pending_step_input / on_step_end await.
+        self.in_dispatch = False
         # Loop interval point: after this step's tools finish, before the next
         # model call — deliver="step" side messages are delivered here. Only done
         # on tool steps: a plain-text step is already a conclusion point, handled
@@ -441,6 +489,9 @@ class Runner:
             try:
                 result = await self._await_with_steer(self.consume_stream(request, acc))
                 if result is None:
+                    # Steer abandoned this attempt; clear stream_acc immediately so
+                    # a concurrent stop or cancel during inbox.poll never persists it.
+                    self.stream_acc = None
                     await self._accept_steer()
                     if self.run.stop_requested:
                         return False
@@ -455,6 +506,7 @@ class Runner:
                 raise
             except Exception as e:                  # noqa: BLE001 —— retriable errors back off and resend the whole step
                 if self._attempt_abandoned:
+                    self.stream_acc = None
                     raise  # A failed cancellation/admission must not resend stale history.
                 # A product may repair request state after a deterministic provider
                 # rejection (for example, compact an underestimated context) and
@@ -467,6 +519,7 @@ class Runner:
                     recovered = await self.recover_llm_failure(e, acc, attempt)
                     if recovered is not None:
                         failure_recovery_used = True
+                        self.stream_acc = None
                         request = recovered
                         continue
                 if (
@@ -476,6 +529,10 @@ class Runner:
                 ):
                     raise
                 backoff = policy.backoffs[min(attempt - 1, len(policy.backoffs) - 1)]
+                # Attempt failed and will be retried from scratch; clear stream_acc
+                # before any retry emit/hook/sleep await so cancellation during backoff
+                # never persists the discarded attempt's partial text or tool_calls.
+                self.stream_acc = None
                 logger.warning(
                     "llm attempt failed, retrying attempt=%d/%d backoff=%.1fs "
                     "partial_len=%d exc=%s: %s",
@@ -613,6 +670,9 @@ class Runner:
 
     async def _accept_steer(self) -> None:
         # The abandoned generator and HTTP-open task have already closed.
+        # Clear any abandoned stream accumulator before stop/poll checks so
+        # on_cancelled() can never read discarded reasoning/text/tool_calls.
+        self.stream_acc = None
         # Stop wins without dequeuing anything; durable input survives restart.
         if self.run.stop_requested:
             return
@@ -700,6 +760,7 @@ class Runner:
         gate = await self.before_tool(call)
         if gate.action is ToolAction.SUSPEND:
             self.suspend_marker = dict(gate.marker)
+            self.in_dispatch = False
             await self.emit(_ev.Suspended(gate.marker))
             return False
         if gate.action is ToolAction.DENY:
@@ -725,6 +786,7 @@ class Runner:
             interaction = await self.after_execute(call, result, index)
             if interaction.kind is InteractionKind.SUSPEND:
                 self.suspend_marker = dict(interaction.marker)
+                self.in_dispatch = False
                 tcid = str(self.suspend_marker.get("tool_call_id") or getattr(call, "id", "") or "")
                 if tcid:
                     self.session.truncate_tool_calls_after(tcid)
@@ -740,6 +802,10 @@ class Runner:
         message = await self.build_tool_message(call, result)
         if message is not None:
             self.session.append(message)
+        # Synchronously advance committed slot count BEFORE emit(ToolResult)
+        # and on_tool_result() awaits so cancellation during post-tool hooks
+        # never duplicates this slot's tool message.
+        self.dispatch_committed_count = index + 1
         ok = outcome_ok and not _result_has_error(result)
         await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
         await self.on_tool_result(call, result, index)
@@ -973,6 +1039,7 @@ class Runner:
         tcid = str(getattr(call, "id", "") or "")
         marker = self.interaction_marker(call, index, req)
         self.suspend_marker = marker
+        self.in_dispatch = False
         if tcid:
             cut_at = self.session.truncate_tool_calls_after(tcid)
             if cut_at is not None:
@@ -1178,7 +1245,21 @@ class Runner:
 
     async def on_cancelled(self) -> None:
         """Cleanup after being interrupted — add an interruption marker, persist.
-        Called before the termination event is emitted."""
+        Called before the termination event is emitted.
+
+        Authoritative state guaranteed by the framework on entry:
+        - :attr:`stream_acc` is non-``None`` **only** if an LLM attempt was
+          interrupted before committing to :attr:`session` (already ``None``
+          after commit, silent-reply rescue, retry backoff, or steer abandon).
+        - :attr:`in_dispatch` is ``True`` **only** while a committed tool batch
+          is actively in flight, and :attr:`dispatch_committed_count` equals the
+          exact number of leading tool slots already committed to :attr:`session`
+          (so uncommitted slots are strictly ``tool_calls[dispatch_committed_count:]``).
+        - Once ``on_cancelled()`` returns normally, the framework will not call
+          it again; if a hard ``task.cancel()`` interrupts *inside* an ``await``
+          before return, the framework re-enters so incomplete persistence can
+          finish (subclasses should separate synchronous memory append from async
+          persistence)."""
         return None
 
     async def on_run_end(self, status: RunStatus) -> None:
