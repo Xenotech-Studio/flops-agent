@@ -7,20 +7,37 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+### Removed
+
+- **Breaking:** the OpenAI/LiteLLM duck-shape fallback in `StreamAccumulator`.
+  `LLMStreamClient.acompletion` must now yield typed `StreamChunk` values; a
+  provider SDK object raises `TypeError` instead of being silently adapted.
+  Translate wire formats inside the client, as `OpenAIStreamClient` does.
+
 ### Added
 
-- Optional database `synchronize_session` capability for atomic, identity-aware
-  reconciliation when independent writers append to a live session. Existing
-  database implementations retain their count-based synchronization behavior.
-
-- Optional `prepare_message` for `stable_compaction.project`, `plan` and
-  `choose_recent_boundary`. Callers may pass stored rows (for example still
-  encrypted); only the retained tail and the older rows a rule actually reads
-  (reinjected tool results, the calls naming them, tool names the window cannot
-  resolve) are prepared, with results byte-identical to preparing everything.
-  Identity-chain (v3) generations only; content-digest generations prepare all
-  rows. `ProjectionConfig.expand_canonical_to_llm_messages` accepts a precomputed
-  `tool_call_names` map.
+- `ProviderStreamChunk` in the public facade and stream contract to surface
+  provider-side activity without dispatching to the local tool executor, with
+  guaranteed upstream async-iterator closure on completion, failure, or stop.
+- Pre-output steering (cancelling and replacing an in-flight LLM attempt when
+  steering input arrives before visible output begins) and bounded completion
+  retries via `LLMStreamRetryPolicy`.
+- `Runner.before_llm_call` (fired before each `acompletion` attempt, including
+  retries) and `Runner.on_stream_open` (fired once the stream handle opens)
+  lifecycle hooks.
+- One-shot deterministic request recovery via `Runner.recover_llm_failure`,
+  evaluated before ordinary transient retry classification.
+- Authoritative runner cancellation and tool-dispatch state:
+  `Runner.stream_acc` holds only the current uncommitted, non-discarded stream
+  attempt; `Runner.in_dispatch` and `Runner.dispatch_committed_count` advance
+  synchronously immediately after each tool message appends to `Session`;
+  explicit stops settle `on_cancelled()` and emit `Cancelled` once.
+- Stable compaction generations with frozen tool projections, forced context
+  compaction, recursive summary folding on context overflow, exact run-boundary
+  planning within send limits, repetition abbreviation, and measured compaction
+  diagnostics.
 - Identity-chain history verification for stable compaction generations
   (`history_digest_version` 3). With `identity_field`, `initial_state` and every
   later generation hash only the persistence identity each message carries, never
@@ -29,23 +46,41 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   identity whenever a message's model-visible content changes. A summarized prefix
   containing unidentified (uncommitted) turns is refused with
   `history_identity_incomplete`. v2 content generations are unchanged.
+- Optional `prepare_message` for `stable_compaction.project`, `plan`, and
+  `choose_recent_boundary`. Callers may pass stored rows (for example still
+  encrypted); only the retained tail and the older rows a rule actually reads
+  (reinjected tool results, the calls naming them, tool names the window cannot
+  resolve) are prepared, with results byte-identical to preparing everything.
+  Identity-chain (v3) generations only; content-digest generations prepare all
+  rows. `ProjectionConfig.expand_canonical_to_llm_messages` accepts a precomputed
+  `tool_call_names` map.
+- Support for windowed `MutableSequence` `Session.messages` containers, bounded
+  compaction scans, lazy reverse tool reinject scans, async
+  `clear_session_suspended`, and `Session` intent helpers.
+- Optional `Database.synchronize_session` capability for atomic, identity-aware
+  reconciliation when independent writers append to a live session. Existing
+  database implementations retain their count-based synchronization behavior.
 - Typed boundary contracts for provider stream chunks, tool calls and outcomes,
-  dispatch records, and run metadata.
-- Interaction events in the public agent-event union and contract tests for the
-  supported import surface.
+  dispatch records, run metadata, and interaction events in the public event
+  union, backed by public-surface contract tests.
 
 ### Changed
 
 - Normalized provider chunks at the framework boundary and tightened runtime
   contracts for embedding applications.
-- Clarified neutral Session and tool-package extension points.
+- Calibrated compaction token estimation for CJK content and improved summary
+  preservation with raw-history backfilling within budget.
+- Clarified neutral `Session` and tool-package extension points and rewrote
+  framework documentation in English around a Learn / Reference structure.
 
-### Removed
+### Fixed
 
-- **Breaking:** the OpenAI/LiteLLM duck-shape fallback in `StreamAccumulator`.
-  `LLMStreamClient.acompletion` must now yield `StreamChunk` values; a provider
-  SDK object raises `TypeError` instead of being silently adapted. Translate
-  wire formats inside the client, as `OpenAIStreamClient` does.
+- Exempted `isMeta` system notifications from user soft-trim during compaction.
+- Persisted shutdown interruption markers in `Runtime.shutdown` before returning
+  so graceful reloads are not misclassified as crashes on recovery.
+- Standardized framework metadata timestamps to UTC.
+- Handled dict returns from `MessageList.find_tool_call_message` and verified
+  compaction summary sources with normalized history checks.
 
 ## [0.2.0] - 2026-09-14
 
@@ -65,7 +100,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Corrected lifecycle, stream-retry, compaction, crypto, and persistence edge
   cases discovered while stabilizing the public API.
 
-[Unreleased]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Xenotech-Studio/flops-agent/releases/tag/v0.2.0
 ## Continue reading
 
