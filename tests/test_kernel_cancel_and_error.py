@@ -93,6 +93,66 @@ def test_describe_error_default_is_the_exception_text():
     print("test_describe_error_default_is_the_exception_text OK")
 
 
+def test_hard_cancel_with_failed_cleanup_reports_failure_without_cancelled_event():
+    async def go():
+        entered = asyncio.Event()
+        emitted = []
+
+        class FailureRunner(Runner):
+            async def accept_query(self):
+                entered.set()
+                await asyncio.Event().wait()
+
+            async def on_cancelled(self):
+                raise OSError("snapshot write failed")
+
+            async def emit(self, event):
+                emitted.append(event)
+                await super().emit(event)
+
+        runtime = Runtime(runner=FailureRunner)
+        run = runtime.start(Session("s_failed_cancel"), Query.text("q"))
+        await asyncio.wait_for(entered.wait(), 2)
+        await run.stop()
+        assert run.task is not None
+        run.task.cancel()
+        result = await asyncio.wait_for(asyncio.gather(run.task, return_exceptions=True), 2)
+        assert isinstance(result[0], asyncio.CancelledError)
+        assert run.status is RunStatus.FAILED
+        assert any(isinstance(event, ev.Error) for event in emitted)
+        assert not any(isinstance(event, ev.Cancelled) for event in emitted)
+    _run(go())
+
+
+def test_completed_stop_during_shutdown_is_persisted_as_terminal():
+    from flops_agent.seams.run_store import InMemoryRunStore
+
+    async def go():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class ShutdownRunner(Runner):
+            async def on_cancelled(self):
+                entered.set()
+                await release.wait()
+
+        store = InMemoryRunStore()
+        runtime = Runtime(llm=SlowLLM(), runner=ShutdownRunner, run_store=store)
+        run = runtime.start(Session("s_stop_reload"), Query.text("q"))
+        await run.stop()
+        await asyncio.wait_for(entered.wait(), 2)
+        await runtime.shutdown()
+        release.set()
+        assert run.task is not None
+        await asyncio.wait_for(run.task, 2)
+        assert run.status is RunStatus.STOPPED
+        meta = store.get_meta(run.id)
+        assert meta is not None and meta.status == "stopped"
+        assert run.id not in store.list_active_run_ids()
+
+    _run(go())
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
@@ -395,76 +455,56 @@ def test_dispatch_committed_count_advances_before_on_tool_result_and_clears_on_s
     print("test_dispatch_committed_count_advances_before_on_tool_result_and_clears_on_suspend OK")
 
 
-def test_settle_cancelled_prevents_reentry_after_on_cancelled_returns_and_allows_retry_if_interrupted():
-    """Framework contract: ``_settle_cancelled()`` must NOT re-enter ``on_cancelled()``
-    if a hard cancel strikes after ``on_cancelled()`` returned (e.g. during ``emit(Cancelled)``),
-    yet MUST re-enter if hard cancel interrupted *inside* ``on_cancelled()`` before it returned."""
+def test_cancel_settlement_survives_repeated_hard_cancel_without_republishing():
     async def go():
-        # Case 1: hard cancel strikes during emit(Cancelled) after on_cancelled() already returned.
-        in_emit_cancelled = asyncio.Event()
-        cancel_calls_1 = 0
-        emit_cancelled_attempts = 0
+        in_hook = asyncio.Event()
+        finish_hook = asyncio.Event()
+        frame_delivered = asyncio.Event()
+        finish_emit = asyncio.Event()
+        calls = []
 
-        class EmitCancelRunner(Runner):
+        class SettlementRunner(Runner):
             async def execute_tool(self, call, stream_sink=None):
                 await self.run.stop()
                 return {"ok": True}
 
             async def on_cancelled(self):
-                nonlocal cancel_calls_1
-                cancel_calls_1 += 1
+                calls.append("hook")
+                in_hook.set()
+                await finish_hook.wait()
 
             async def emit(self, event):
-                nonlocal emit_cancelled_attempts
-                if isinstance(event, ev.Cancelled):
-                    emit_cancelled_attempts += 1
-                    if emit_cancelled_attempts == 1:
-                        in_emit_cancelled.set()
-                        await asyncio.sleep(10)
                 await super().emit(event)
+                if isinstance(event, ev.Cancelled):
+                    calls.append("frame")
+                    frame_delivered.set()
+                    await finish_emit.wait()
 
         class OneToolLLM:
             async def acompletion(self, **kw):
                 async def gen():
-                    yield tool_chunk("ping", {"x": 1}, cid="call_reentry_1")
+                    yield tool_chunk("ping", {"x": 1}, cid="call_reentry")
                     yield finish_chunk("tool_calls")
                 return gen()
 
-        rt1 = Runtime(llm=OneToolLLM(), runner=EmitCancelRunner)
-        run1 = rt1.start(Session("s_reentry_1"), Query.text("q"))
-        await asyncio.wait_for(in_emit_cancelled.wait(), 2.0)
-        assert run1.task is not None
-        run1.task.cancel()
-        await asyncio.gather(run1.task, return_exceptions=True)
-        assert cancel_calls_1 == 1, f"on_cancelled must not re-enter after returning: {cancel_calls_1}"
-
-        # Case 2: hard cancel strikes INSIDE on_cancelled() before it returns -> must re-enter to finish!
-        in_on_cancelled = asyncio.Event()
-        cancel_entries_2 = 0
-        cancel_completions_2 = 0
-
-        class MidOnCancelledRunner(Runner):
-            async def execute_tool(self, call, stream_sink=None):
-                await self.run.stop()
-                return {"ok": True}
-
-            async def on_cancelled(self):
-                nonlocal cancel_entries_2, cancel_completions_2
-                cancel_entries_2 += 1
-                if cancel_entries_2 == 1:
-                    in_on_cancelled.set()
-                    await asyncio.sleep(10)
-                cancel_completions_2 += 1
-
-        rt2 = Runtime(llm=OneToolLLM(), runner=MidOnCancelledRunner)
-        run2 = rt2.start(Session("s_reentry_2"), Query.text("q"))
-        await asyncio.wait_for(in_on_cancelled.wait(), 2.0)
-        assert run2.task is not None
-        run2.task.cancel()
-        await asyncio.gather(run2.task, return_exceptions=True)
-        assert cancel_entries_2 == 2 and cancel_completions_2 == 1, (cancel_entries_2, cancel_completions_2)
+        runtime = Runtime(llm=OneToolLLM(), runner=SettlementRunner)
+        run = runtime.start(Session("s_reentry"), Query.text("q"))
+        await asyncio.wait_for(in_hook.wait(), 2.0)
+        assert run.task is not None
+        run.task.cancel()
+        await asyncio.sleep(0)
+        assert calls == ["hook"]
+        finish_hook.set()
+        await asyncio.wait_for(frame_delivered.wait(), 2.0)
+        run.task.cancel()
+        await asyncio.sleep(0)
+        assert calls == ["hook", "frame"]
+        finish_emit.set()
+        result = await asyncio.wait_for(asyncio.gather(run.task, return_exceptions=True), 2.0)
+        assert isinstance(result[0], asyncio.CancelledError)
+        assert calls == ["hook", "frame"]
+        assert run.status is RunStatus.STOPPED
     _run(go())
-    print("test_settle_cancelled_prevents_reentry_after_on_cancelled_returns_and_allows_retry_if_interrupted OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

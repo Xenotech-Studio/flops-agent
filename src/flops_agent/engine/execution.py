@@ -525,7 +525,7 @@ class Run:
         if self._store is not None:
             async with self._store_write_lock:
                 try:
-                    if self.interrupted:
+                    if self.interrupted and not self.stop_requested:
                         await asyncio.to_thread(self._store.mark_interrupted, self.id)
                     else:
                         # Record the final status in the store as-is
@@ -594,6 +594,8 @@ class Run:
         if store is not None:
             await self.initialize_store()
             async with self._store_write_lock:
+                if self.done:
+                    return  # finish has taken ownership of the durable state
                 try:
                     await asyncio.to_thread(store.mark_interrupted, self.id)
                 except Exception:

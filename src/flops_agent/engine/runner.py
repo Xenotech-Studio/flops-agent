@@ -166,8 +166,8 @@ class Runner:
         :meth:`handle_tool_call` (before ``emit(ToolResult)`` and
         ``on_tool_result`` awaits), so cancellation during post-tool hooks never
         re-emits a synthetic tool row for an already-committed slot."""
-        self._cancel_hook_completed: bool = False
-        self._cancelled_event_emitted: bool = False
+        self._cancel_settlement: Optional[asyncio.Task[None]] = None
+        self._pending_tool_result: Optional[tuple[int, ToolCall, object]] = None
         #: Resumed dispatch: the calls dispatched this step were already dispatched
         #: by a previous process; ``{tool_call_id: dispatch record}``.
         #: Empty = normal dispatch. See :meth:`resume_dispatch_plan`.
@@ -226,23 +226,23 @@ class Runner:
         error_message: Optional[str] = None
         cancelled = False
         try:
-            await self.accept_query()
-            await self.on_loop_start()
-            status = await self.loop()
-        except asyncio.CancelledError:
-            cancelled = True
-            status = RunStatus.STOPPED
-            if self.run.stop_requested:
-                # Explicit stop + hard cancel (product layer calls stop() then
-                # task.cancel(), without waiting for this step to finish): clean up
-                # through the same single-completion settlement as _end_stopped().
-                # Cancellation caused by shutdown (stop_requested not set) doesn't
-                # emit this: that's not "the user stopped it", it's "the process
-                # is going away".
-                try:
-                    await self._settle_cancelled()
-                except Exception:
-                    logger.exception("on_cancelled failed run=%s", self.run.id)
+            try:
+                await self.accept_query()
+                await self.on_loop_start()
+                status = await self.loop()
+            except asyncio.CancelledError:
+                cancelled = True
+                status = RunStatus.STOPPED
+                # Shutdown leaves history for recovery. An explicit stop settles
+                # the same cancellation even if another stop interrupts its waiter.
+                if self.run.stop_requested:
+                    while True:
+                        try:
+                            await self._settle_cancelled()
+                            break
+                        except asyncio.CancelledError:
+                            if self._cancel_settlement is not None and self._cancel_settlement.cancelled():
+                                raise
         except Exception as e:                      # noqa: BLE001 —— the final status must land on the Run
             logger.exception("runner failed run=%s", self.run.id)
             status, error = RunStatus.FAILED, e
@@ -326,20 +326,14 @@ class Runner:
         return None
 
     async def _settle_cancelled(self) -> None:
-        """Run :meth:`on_cancelled` and emit ``Cancelled`` at most once per run.
+        """Let all cancellation waiters share a single cleanup and event publication."""
+        if self._cancel_settlement is None:
+            self._cancel_settlement = asyncio.create_task(self._publish_cancellation())
+        await asyncio.shield(self._cancel_settlement)
 
-        If a hard ``task.cancel()`` strikes *after* ``on_cancelled()`` already
-        returned (e.g. during ``emit(Cancelled)``), ``on_cancelled()`` is NOT
-        re-entered. If a hard cancel interrupts *inside* ``on_cancelled()``
-        before it finishes, ``drive()`` re-enters ``on_cancelled()`` so partial
-        persistence can complete cleanly.
-        """
-        if not self._cancel_hook_completed:
-            await self.on_cancelled()
-            self._cancel_hook_completed = True
-        if not self._cancelled_event_emitted:
-            await self.emit(_ev.Cancelled())
-            self._cancelled_event_emitted = True
+    async def _publish_cancellation(self) -> None:
+        await self.on_cancelled()
+        await self.emit(_ev.Cancelled())
 
     async def _end_stopped(self) -> RunStatus:
         """Shared cleanup for being stopped: interruption cleanup hook + Cancelled
@@ -363,6 +357,7 @@ class Runner:
         self.stream_acc = None
         self.in_dispatch = False
         self.dispatch_committed_count = 0
+        self._pending_tool_result = None
 
         # This step's plan: normally call the LLM; on resume / bridging, dispatch
         # existing calls directly; can also just end here.
@@ -799,17 +794,28 @@ class Runner:
 
         result = await self.after_tool(call, result)
 
-        message = await self.build_tool_message(call, result)
-        if message is not None:
-            self.session.append(message)
-        # Synchronously advance committed slot count BEFORE emit(ToolResult)
-        # and on_tool_result() awaits so cancellation during post-tool hooks
-        # never duplicates this slot's tool message.
-        self.dispatch_committed_count = index + 1
+        self._pending_tool_result = (index, call, result)
+        await self.commit_pending_tool_result()
         ok = outcome_ok and not _result_has_error(result)
         await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
         await self.on_tool_result(call, result, index)
         return True
+
+    async def commit_pending_tool_result(self) -> None:
+        """Commit a shaped terminal result, if any, through the normal message gate.
+
+        A product with a cancellation snapshot can call this before filling
+        unfinished slots. Its message builder must support retry if interrupted.
+        """
+        pending = getattr(self, "_pending_tool_result", None)
+        if pending is None:
+            return
+        index, call, result = pending
+        message = await self.build_tool_message(call, result)
+        if message is not None:
+            self.session.append(message)
+        self.dispatch_committed_count = index + 1
+        self._pending_tool_result = None
 
     async def _execute_streaming(self, call: ToolCall, index: int) -> ToolOutcome:
         """Execute one call; any deltas the tool pushes through ``stream_sink``
@@ -1255,11 +1261,9 @@ class Runner:
           is actively in flight, and :attr:`dispatch_committed_count` equals the
           exact number of leading tool slots already committed to :attr:`session`
           (so uncommitted slots are strictly ``tool_calls[dispatch_committed_count:]``).
-        - Once ``on_cancelled()`` returns normally, the framework will not call
-          it again; if a hard ``task.cancel()`` interrupts *inside* an ``await``
-          before return, the framework re-enters so incomplete persistence can
-          finish (subclasses should separate synchronous memory append from async
-          persistence)."""
+        - Explicit stop settlement runs this hook and publishes Cancelled in one
+          task. Cancelling its waiter does not restart either operation.
+        """
         return None
 
     async def on_run_end(self, status: RunStatus) -> None:
