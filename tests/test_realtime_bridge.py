@@ -175,13 +175,17 @@ def test_bug1_submit_tool_result_failure_preserves_pending_blocks_blind_retry_an
         # ResponseDone MUST NOT have sent a bogus response.create!
         assert not any(f["type"] == "response.create" for f in ws.sent)
 
-        # Session ends with strictly paired [assistant(tool_calls=[c1]), tool(c1 aborted)]!
+        # Session ends with strictly paired [assistant(tool_calls=[c1]), tool(c1 delivery_unknown)]!
         stored = db.load_messages("conv_b1")
         assert [m["role"] for m in stored] == ["assistant", "tool"]
         assert stored[0]["tool_calls"][0]["id"] == "c1"
         assert stored[1]["tool_call_id"] == "c1"
-        assert stored[1]["realtime"]["fidelity"] == "synthetic_abort"
-        assert "uncertain_delivery" in stored[1]["content"]
+        assert stored[1]["realtime"]["fidelity"] == "delivery_unknown"
+        assert stored[1]["realtime"]["execution_status"] == "unknown"
+        assert stored[1]["realtime"]["delivery_status"] == "unknown"
+        assert stored[1]["realtime"]["cancelled"] is False
+        body = json.loads(stored[1]["content"])
+        assert body["status"] == "unknown" and body["cancelled"] is False and body["retry_safe"] is False
 
     asyncio.run(_run())
 
@@ -1129,12 +1133,224 @@ def test_defect5_concurrent_in_flight_submit_tool_result_and_end_call_no_double_
         await consumer
 
         assert summary.tool_calls_completed == 0
-        assert summary.tool_calls_aborted == 1
+        assert summary.tool_calls_aborted == 0
+        assert summary.tool_calls_uncertain == 1
         stored = db.load_messages("conv_d5")
         assert [m["role"] for m in stored] == ["assistant", "tool"]
         assert stored[1]["tool_call_id"] == "c_race"
-        assert stored[1]["realtime"]["fidelity"] == "synthetic_abort"
-        assert "in_flight" in stored[1]["content"]
+        assert stored[1]["realtime"]["fidelity"] == "delivery_unknown"
+        assert stored[1]["realtime"]["execution_status"] == "unknown"
+        assert stored[1]["realtime"]["delivery_status"] == "unknown"
+        assert stored[1]["realtime"]["cancelled"] is False
+        body = json.loads(stored[1]["content"])
+        assert body["status"] == "unknown"
+        assert body["execution_status"] == "unknown"
+        assert body["delivery_status"] == "unknown"
+        assert body["cancelled"] is False
+        assert body["retry_safe"] is False
+        assert "aborted" not in body
+        assert body["in_flight_at_call_end"] is True
         assert not any(f["type"] == "response.create" for f in ws.sent)
+
+    asyncio.run(_run())
+
+
+def test_round3_defect1_end_call_break_on_each_derived_event_variant() -> None:
+    """Regression test for Round-3 Defect #1: calling end_call() + break while handling
+    InputAudioCommitted, UserTranscriptDone, AssistantTranscriptDone, or ResponseDone
+    MUST deliver all derived write-backs in causal order without MessageNotFound or loss."""
+
+    async def _run() -> None:
+        # Variant A: break right on InputAudioCommitted -> append(placeholder) precedes replace(asr_incomplete)!
+        ws_a = _ScriptedWS([{"type": "input_audio_buffer.committed", "item_id": "u_a"}])
+        ws_a.enable_live_queue()
+        db_a = InMemoryDatabase()
+        db_a.create_session("s_a")
+        sess_a = Session("s_a")
+        b_a = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_a)), session_id="s_a", call_id="ca")
+        await b_a.start()
+        async for ev in b_a.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_a, sess_a, ev)
+            if getattr(ev, "kind", "") == "input_audio.committed":
+                s = await b_a.end_call()
+                for wb in s.final_write_backs:
+                    _apply_write_back(db_a, sess_a, wb)
+                break
+        msgs_a = db_a.load_messages("s_a")
+        assert len(msgs_a) == 1 and msgs_a[0]["realtime"]["fidelity"] == "asr_incomplete"
+
+        # Variant B: break right on UserTranscriptDone (after placeholder was already applied)!
+        ws_b = _ScriptedWS([
+            {"type": "input_audio_buffer.committed", "item_id": "u_b"},
+            {"type": "conversation.item.input_audio_transcription.completed", "item_id": "u_b", "transcript": "Hello world"},
+        ])
+        ws_b.enable_live_queue()
+        db_b = InMemoryDatabase()
+        db_b.create_session("s_b")
+        sess_b = Session("s_b")
+        b_b = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_b)), session_id="s_b", call_id="cb")
+        await b_b.start()
+        async for ev in b_b.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_b, sess_b, ev)
+            if getattr(ev, "kind", "") == "user_transcript.done":
+                s = await b_b.end_call()
+                for wb in s.final_write_backs:
+                    _apply_write_back(db_b, sess_b, wb)
+                break
+        msgs_b = db_b.load_messages("s_b")
+        assert len(msgs_b) == 1 and msgs_b[0]["content"] == "Hello world"
+
+        # Variant C: break right on AssistantTranscriptDone!
+        ws_c = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "rc"}},
+            {"type": "response.output_audio_transcript.done", "response_id": "rc", "item_id": "ac", "transcript": "All set."},
+        ])
+        ws_c.enable_live_queue()
+        db_c = InMemoryDatabase()
+        db_c.create_session("s_c")
+        sess_c = Session("s_c")
+        b_c = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_c)), session_id="s_c", call_id="cc")
+        await b_c.start()
+        async for ev in b_c.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_c, sess_c, ev)
+            if getattr(ev, "kind", "") == "assistant_transcript.done":
+                s = await b_c.end_call()
+                for wb in s.final_write_backs:
+                    _apply_write_back(db_c, sess_c, wb)
+                break
+        msgs_c = db_c.load_messages("s_c")
+        assert len(msgs_c) == 1 and msgs_c[0]["content"] == "All set."
+
+        # Variant D: break right on ResponseDone that flushed a completed tool_exchange!
+        ws_d = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "rd"}},
+            {"type": "response.function_call_arguments.done", "response_id": "rd", "call_id": "cd1", "name": "ping", "arguments": "{}"},
+            {"type": "response.done", "response": {"id": "rd", "status": "completed"}},
+        ])
+        ws_d.enable_live_queue()
+        db_d = InMemoryDatabase()
+        db_d.create_session("s_d")
+        sess_d = Session("s_d")
+        b_d = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_d)), session_id="s_d", call_id="cd")
+        await b_d.start()
+        async for ev in b_d.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_d, sess_d, ev)
+            elif isinstance(ev, RealtimeToolCallRequested):
+                await b_d.submit_tool_result("cd1", {"pong": True}, trigger_response=False)
+            elif getattr(ev, "kind", "") == "response.done":
+                s = await b_d.end_call()
+                for wb in s.final_write_backs:
+                    _apply_write_back(db_d, sess_d, wb)
+                break
+        msgs_d = db_d.load_messages("s_d")
+        assert [m["role"] for m in msgs_d] == ["assistant", "tool"]
+        assert msgs_d[1]["tool_call_id"] == "cd1"
+
+    asyncio.run(_run())
+
+
+def test_round3_defect3_dual_modality_text_plus_audio_no_transcript_cancelled_flushes_in_order() -> None:
+    """Regression test for Round-3 Defect #3: text.delta + audio.delta (without audio_transcript.delta)
+    followed by ResponseDone(cancelled) MUST flush Turn 1 immediately BEFORE Turn 2."""
+
+    async def _run() -> None:
+        ws = _ScriptedWS([
+            # Turn 1: text.delta followed by audio.delta (no audio_transcript.delta!) then cancelled
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.text.delta", "response_id": "r1", "item_id": "item_1", "delta": "Turn one partial"},
+            {"type": "response.audio.delta", "response_id": "r1", "item_id": "item_1", "delta": base64.b64encode(b"\x01\x02").decode()},
+            {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}},
+            # Turn 2: user speaks and assistant finishes normally
+            {"type": "input_audio_buffer.committed", "item_id": "u2"},
+            {"type": "conversation.item.input_audio_transcription.completed", "item_id": "u2", "transcript": "New question"},
+            {"type": "response.created", "response": {"id": "r2"}},
+            {"type": "response.text.done", "response_id": "r2", "item_id": "item_2", "text": "Turn two complete."},
+            {"type": "response.done", "response": {"id": "r2", "status": "completed"}},
+        ])
+        client = QwenOmniRealtimeClient(transport=_ScriptedTransport(ws))
+        db = InMemoryDatabase()
+        db.create_session("conv_r3d3")
+        session = Session("conv_r3d3")
+        bridge = RealtimeSessionBridge(client=client, session_id="conv_r3d3", call_id="c_r3d3")
+        await bridge.start()
+
+        async for ev in bridge.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db, session, ev)
+
+        stored = db.load_messages("conv_r3d3")
+        # Turn 1 flushed AT r1 cancel (index 0), strictly BEFORE Turn 2 user (index 1) & assistant (index 2)!
+        assert [(m["role"], m["content"]) for m in stored] == [
+            ("assistant", "Turn one partial"),
+            ("user", "New question"),
+            ("assistant", "Turn two complete."),
+        ]
+        assert stored[0]["realtime"]["interrupted"] is True
+        assert stored[2]["realtime"]["interrupted"] is False
+
+    asyncio.run(_run())
+
+
+def test_round3_defect4_auto_respond_state_machine_no_ghost_response_create_on_r3() -> None:
+    """Regression test for Round-3 Defect #4: deferred auto-respond from c1 during active r2
+    MUST be cleared once r2 finishes with c2 (and c2 triggers r3), so ResponseDone(r3)
+    NEVER emits a ghost response.create."""
+
+    async def _run() -> None:
+        ws = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.function_call_arguments.done", "response_id": "r1", "call_id": "c1", "name": "t1", "arguments": "{}"},
+            {"type": "response.done", "response": {"id": "r1", "status": "completed"}},
+            {"type": "response.created", "response": {"id": "r2"}},
+        ])
+        ws.enable_live_queue()
+        client = OpenAIRealtimeClient(transport=_ScriptedTransport(ws))
+        bridge = RealtimeSessionBridge(client=client, session_id="conv_r3d4")
+        await bridge.start()
+
+        r2_started = asyncio.Event()
+        r2_done = asyncio.Event()
+        r3_done = asyncio.Event()
+
+        async def _consume() -> None:
+            async for ev in bridge.events():
+                if getattr(ev, "kind", "") == "response.started" and getattr(ev, "response_id", None) == "r2":
+                    r2_started.set()
+                elif getattr(ev, "kind", "") == "response.done" and getattr(ev, "response_id", None) == "r2":
+                    r2_done.set()
+                elif getattr(ev, "kind", "") == "response.done" and getattr(ev, "response_id", None) == "r3":
+                    r3_done.set()
+
+        consumer = asyncio.create_task(_consume())
+        await asyncio.wait_for(r2_started.wait(), timeout=1.0)
+
+        # c1 completes while r2 is active -> defers awaiting r2 done
+        await bridge.submit_tool_result("c1", {"from": "c1"})
+        assert [f["type"] for f in ws.sent].count("response.create") == 0
+
+        # r2 emits new tool c2 and completes -> deferred state resets, no response.create while c2 pending
+        ws.push_live({"type": "response.function_call_arguments.done", "response_id": "r2", "call_id": "c2", "name": "t2", "arguments": "{}"})
+        ws.push_live({"type": "response.done", "response": {"id": "r2", "status": "completed"}})
+        await asyncio.wait_for(r2_done.wait(), timeout=1.0)
+        assert [f["type"] for f in ws.sent].count("response.create") == 0
+
+        # c2 completes -> triggers ONE response.create for r3
+        await bridge.submit_tool_result("c2", {"from": "c2"})
+        assert [f["type"] for f in ws.sent].count("response.create") == 1
+
+        # r3 starts and finishes -> MUST NOT fire a second ghost response.create!
+        ws.push_live({"type": "response.created", "response": {"id": "r3"}})
+        ws.push_live({"type": "response.output_audio_transcript.done", "response_id": "r3", "item_id": "a3", "transcript": "Combined answer."})
+        ws.push_live({"type": "response.done", "response": {"id": "r3", "status": "completed"}})
+        await asyncio.wait_for(r3_done.wait(), timeout=1.0)
+
+        assert [f["type"] for f in ws.sent].count("response.create") == 1
+
+        await bridge.end_call()
+        await consumer
 
     asyncio.run(_run())

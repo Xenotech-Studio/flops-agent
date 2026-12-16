@@ -80,6 +80,7 @@ WriteBackFidelity = Literal[
     "truncated_on_interrupt",
     "client_aligned_interrupt",
     "synthetic_abort",
+    "delivery_unknown",
     "media_placeholder",
 ]
 

@@ -43,9 +43,12 @@ error classification:
   the persisted `Session`.
 - `submit_tool_result` keeps `call_id` in `pending_tool_calls` until wire
   delivery succeeds, never sends `response.create` while another response is
-  active or when the originating response was cancelled/failed, and resolves
-  concurrent in-flight `end_call()` cleanly without double-counting or duplicate
-  writes. Mid-flight transport failures set `delivery_uncertain=True` and raise
+  active or when the originating response was cancelled/failed (using an explicit
+  target-response auto-respond state machine), and resolves concurrent in-flight
+  `end_call()` cleanly without double-counting, duplicate writes, or falsely
+  claiming external cancellation succeeded (`fidelity="delivery_unknown"`,
+  `execution_status="unknown"`, `cancelled=False`, `retry_safe=False`). Mid-flight
+  transport failures set `delivery_uncertain=True` and raise
   `ToolResultDeliveryAmbiguousError` on blind retry.
 
 ## Provider Capability Matrix & Fidelity Limits

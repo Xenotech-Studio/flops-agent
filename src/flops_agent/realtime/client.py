@@ -692,16 +692,23 @@ class RealtimeSession(ABC):
                 last_non_injectable = idx
 
         split_idx = last_non_injectable + 1
-        # Also ensure split_idx doesn't land on a RealtimeHistoryToolResult whose call is in the degraded prefix.
-        degraded_call_ids = {
-            it.call_id for it in seed.items[:split_idx] if isinstance(it, RealtimeHistoryToolCall)
-        }
-        while split_idx < len(seed.items):
-            nxt = seed.items[split_idx]
-            if isinstance(nxt, RealtimeHistoryToolResult) and nxt.call_id in degraded_call_ids:
-                split_idx += 1
-            else:
-                break
+        # Fixed-point closure over ALL remaining items (including non-adjacent tool results):
+        # if ANY RealtimeHistoryToolResult anywhere in seed.items[split_idx:] references a
+        # call_id whose RealtimeHistoryToolCall lies in seed.items[:split_idx], advance
+        # split_idx past that result and re-check so chronological order is preserved and
+        # ZERO orphaned function_call_output items can ever reach conversation.item.create!
+        changed = True
+        while changed:
+            changed = False
+            degraded_call_ids = {
+                it.call_id for it in seed.items[:split_idx] if isinstance(it, RealtimeHistoryToolCall)
+            }
+            for j in range(split_idx, len(seed.items)):
+                cand = seed.items[j]
+                if isinstance(cand, RealtimeHistoryToolResult) and cand.call_id in degraded_call_ids:
+                    split_idx = j + 1
+                    changed = True
+                    break
 
         degraded = list(seed.items[:split_idx])
         injectable = list(seed.items[split_idx:])

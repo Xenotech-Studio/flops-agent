@@ -569,3 +569,76 @@ def test_qwen_flat_tool_schema_and_auth_close_code_1008_cleanup() -> None:
         assert ws.close_calls == 1
 
     asyncio.run(_run())
+
+
+def test_round3_defect5_mixed_history_fixed_point_closure_over_non_adjacent_tool_results() -> None:
+    """Regression test for Round-3 Defect #5: mixed history injection MUST compute fixed-point
+    closure over non-adjacent tool results (including chained calls) so ZERO orphaned
+    function_call_output items are ever sent via conversation.item.create while preserving
+    chronological order."""
+
+    async def _run() -> None:
+        caps = RealtimeCapabilities(
+            provider="openai",
+            protocol_mode="openai_ga",
+            supports_conversation_item_create=True,
+            supports_assistant_text_item_create=False,
+            supports_function_call_item_create=True,
+            supports_function_call_output_item_create=True,
+        )
+
+        # Case A: [ToolCall(c1), Assistant(non-injectable), User("mid"), ToolResult(c1),
+        #          ToolCall(c2), User("mid2"), ToolResult(c2), User("final")]
+        # Closure must degrade [0..3] (through ToolResult(c1)) into instructions and keep
+        # [4..7] (complete c2 pair + final user) in conversation.item.create!
+        ws_a = FakeWebSocket([])
+        client_a = OpenAIRealtimeClient(transport=FakeTransportFactory(ws_a), capabilities_override=caps)
+        seed_a = build_realtime_history_seed([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f1", "arguments": "{}"}}]},
+            {"role": "assistant", "content": "Non-injectable assistant note"},
+            {"role": "user", "content": "Interleaved user message"},
+            {"role": "tool", "tool_call_id": "c1", "content": "out1"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "f2", "arguments": "{}"}}]},
+            {"role": "user", "content": "Mid2"},
+            {"role": "tool", "tool_call_id": "c2", "content": "out2"},
+            {"role": "user", "content": "Final question"},
+        ])
+        sess_a = await client_a.connect(RealtimeSessionConfig(instructions="Base"), history_seed=seed_a)
+        creates_a = [f["item"] for f in ws_a.sent_json if f["type"] == "conversation.item.create"]
+        # Zero orphaned function_call_output: c1 is in instructions, ONLY c2 + final are in item.create!
+        injected_fc_ids = {it["call_id"] for it in creates_a if it["type"] == "function_call"}
+        injected_fco_ids = {it["call_id"] for it in creates_a if it["type"] == "function_call_output"}
+        assert injected_fco_ids <= injected_fc_ids
+        assert injected_fc_ids == {"c2"}
+        assert injected_fco_ids == {"c2"}
+        assert creates_a[-1]["content"][0]["text"] == "Final question"
+        assert "TOOL_RESULT [id=c1, name=f1]: out1" in ws_a.sent_json[0]["session"]["instructions"]
+        assert sess_a.initial_history_report is not None
+        assert sess_a.initial_history_report.mode == "mixed"
+        assert sess_a.initial_history_report.lossless is False
+        assert any(w.code == "degraded_to_instructions" for w in sess_a.initial_history_report.warnings)
+        await sess_a.close()
+
+        # Case B (chained closure): [ToolCall(c1), Assistant(x), ToolCall(c2), ToolResult(c1),
+        #                            User("between"), ToolResult(c2), User("tail")]
+        # Sweeping past ToolResult(c1) pulls ToolCall(c2) into degraded, which MUST trigger
+        # a second closure pass pulling ToolResult(c2) into degraded too, leaving ONLY User("tail")!
+        ws_b = FakeWebSocket([])
+        client_b = OpenAIRealtimeClient(transport=FakeTransportFactory(ws_b), capabilities_override=caps)
+        seed_b = build_realtime_history_seed([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f1", "arguments": "{}"}}]},
+            {"role": "assistant", "content": "Non-injectable"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "f2", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "out1"},
+            {"role": "user", "content": "Between"},
+            {"role": "tool", "tool_call_id": "c2", "content": "out2"},
+            {"role": "user", "content": "Tail only"},
+        ])
+        sess_b = await client_b.connect(RealtimeSessionConfig(instructions="Base"), history_seed=seed_b)
+        creates_b = [f["item"] for f in ws_b.sent_json if f["type"] == "conversation.item.create"]
+        assert len(creates_b) == 1
+        assert creates_b[0]["type"] == "message" and creates_b[0]["content"][0]["text"] == "Tail only"
+        assert "TOOL_RESULT [id=c2, name=f2]: out2" in ws_b.sent_json[0]["session"]["instructions"]
+        await sess_b.close()
+
+    asyncio.run(_run())
