@@ -246,31 +246,32 @@ def _item_char_weight(item: RealtimeHistoryItem) -> int:
 
 
 def _group_atomic_units(items: Sequence[RealtimeHistoryItem]) -> List[List[RealtimeHistoryItem]]:
-    """Group items into atomic units so budget trimming never tears a tool-call exchange
-    or leaves an empty list when items exist.
+    """Group items into dependency-closed atomic units so budget trimming never
+    tears a tool-call exchange (even when non-adjacent messages sit between a
+    ``function_call`` and its ``function_call_output``) and never leaves an
+    empty list when items exist.
     """
+    n = len(items)
+    # Map each call_id to the last index of any matching RealtimeHistoryToolResult.
+    last_result_idx: Dict[str, int] = {}
+    for idx, it in enumerate(items):
+        if isinstance(it, RealtimeHistoryToolResult):
+            last_result_idx[it.call_id] = idx
+
     units: List[List[RealtimeHistoryItem]] = []
     i = 0
-    n = len(items)
     while i < n:
         it = items[i]
         if isinstance(it, RealtimeHistoryToolCall):
-            # Group contiguous tool calls (parallel batch) together with their following tool results.
-            unit: List[RealtimeHistoryItem] = []
-            batch_ids: set[str] = set()
-            while i < n and isinstance(items[i], RealtimeHistoryToolCall):
-                tc = cast(RealtimeHistoryToolCall, items[i])
-                unit.append(tc)
-                batch_ids.add(tc.call_id)
-                i += 1
-            while i < n and isinstance(items[i], RealtimeHistoryToolResult):
-                tr = cast(RealtimeHistoryToolResult, items[i])
-                if tr.call_id in batch_ids:
-                    unit.append(tr)
-                    i += 1
-                else:
-                    break
-            units.append(unit)
+            end = max(i, last_result_idx.get(it.call_id, i))
+            j = i
+            while j <= end:
+                cur = items[j]
+                if isinstance(cur, RealtimeHistoryToolCall):
+                    end = max(end, last_result_idx.get(cur.call_id, j))
+                j += 1
+            units.append(list(items[i : end + 1]))
+            i = end + 1
         else:
             units.append([it])
             i += 1
@@ -534,6 +535,30 @@ def build_realtime_history_seed(
             dropped_items += len(removed_unit)
         if dropped_items > 0:
             items = [it for u in units for it in u]
+            # Defensive post-trim orphan strip: guarantee zero orphaned RealtimeHistoryToolResult
+            # even if unusual history interleaved tool calls/results across trimmed boundaries.
+            retained_tc_ids = {
+                it.call_id for it in items if isinstance(it, RealtimeHistoryToolCall)
+            }
+            cleaned: List[RealtimeHistoryItem] = []
+            orphaned_after_trim = 0
+            for it in items:
+                if isinstance(it, RealtimeHistoryToolResult) and it.call_id not in retained_tc_ids:
+                    orphaned_after_trim += 1
+                    continue
+                cleaned.append(it)
+            items = cleaned
+            if orphaned_after_trim > 0:
+                warnings.append(
+                    HistoryFidelityWarning(
+                        code="orphaned_tool_result_dropped",
+                        message=(
+                            f"Dropped {orphaned_after_trim} orphaned tool result(s) whose "
+                            "parent tool call was trimmed by max_history_chars."
+                        ),
+                        item_count=orphaned_after_trim,
+                    )
+                )
             warnings.append(
                 HistoryFidelityWarning(
                     code="content_trimmed",

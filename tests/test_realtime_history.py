@@ -251,3 +251,92 @@ def test_canonical_write_back_messages_are_session_and_compaction_compatible() -
 
     stripped = [{k: v for k, v in m.items() if k != REALTIME_META_KEY} for m in session.messages]
     assert history_digest_v2(session.messages) == history_digest_v2(stripped)
+
+
+def test_defect6_non_adjacent_tool_budget_trim_no_orphan_and_empty_seed_with_warnings_not_lossless() -> None:
+    """Regression test for Defect #6:
+    (a) Non-adjacent [tool_call, interleaved_msg, tool_result] trimmed by budget must NEVER leave
+        an orphaned RealtimeHistoryToolResult.
+    (b) An empty seed that carries warnings (e.g. dropped orphan or skipped prefix) MUST report
+        lossless=False in both build_realtime_history_seed and inject_history_seed."""
+    import asyncio
+    from collections.abc import Mapping, Sequence
+    from typing import Any, List, Optional
+    from flops_agent import OpenAIRealtimeClient, RealtimeSessionConfig
+
+    # 6a-1: Non-adjacent tool call + result followed by a newer message -> drop entire span atomically.
+    messages_with_tail = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c_na", "type": "function", "function": {"name": "search", "arguments": '{"q":"long query text"}'}}
+            ],
+        },
+        {"role": "user", "content": "interleaved message " + ("x" * 100)},
+        {"role": "tool", "tool_call_id": "c_na", "content": "tool output " + ("y" * 100)},
+        {"role": "user", "content": "Latest question"},
+    ]
+    seed_trimmed = build_realtime_history_seed(messages_with_tail, max_history_chars=40)
+    assert not any(isinstance(it, RealtimeHistoryToolResult) for it in seed_trimmed.items)
+    assert len(seed_trimmed.items) == 1
+    assert isinstance(seed_trimmed.items[0], RealtimeHistoryMessage)
+    assert seed_trimmed.items[0].text == "Latest question"
+
+    # 6a-2: Non-adjacent span is the ONLY unit -> kept intact as one valid span (no orphan, no empty).
+    seed_only_span = build_realtime_history_seed(messages_with_tail[:3], max_history_chars=40)
+    assert len(seed_only_span.items) == 3
+    assert isinstance(seed_only_span.items[0], RealtimeHistoryToolCall)
+    assert isinstance(seed_only_span.items[2], RealtimeHistoryToolResult)
+
+    # 6b: Empty seed with warnings MUST report lossless=False on inject_history_seed!
+    empty_with_warn = build_realtime_history_seed(
+        [{"role": "tool", "tool_call_id": "orphan_only", "content": "dropped"}],
+    )
+    assert empty_with_warn.is_empty is True
+    assert empty_with_warn.lossless is False
+    assert any(w.code == "orphaned_tool_result_dropped" for w in empty_with_warn.warnings)
+
+    class _NoopWS:
+        def __init__(self) -> None:
+            self.sent: List[str] = []
+
+        async def send_text(self, data: str) -> None:
+            self.sent.append(data)
+
+        async def recv_text(self) -> Optional[str]:
+            return None
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            return None
+
+        @property
+        def close_code(self) -> Optional[int]:
+            return 1000
+
+        @property
+        def close_reason(self) -> str:
+            return ""
+
+    class _NoopTransport:
+        async def connect(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            subprotocols: Sequence[str] = (),
+            timeout: float = 30.0,
+        ) -> Any:
+            return _NoopWS()
+
+    async def _run() -> None:
+        client = OpenAIRealtimeClient(transport=_NoopTransport())
+        sess = await client.connect(RealtimeSessionConfig(), history_seed=empty_with_warn)
+        rep = sess.initial_history_report
+        assert rep is not None
+        assert rep.mode == "none"
+        assert rep.lossless is False
+        assert any(w.code == "orphaned_tool_result_dropped" for w in rep.warnings)
+        await sess.close()
+
+    asyncio.run(_run())

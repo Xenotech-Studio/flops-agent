@@ -612,13 +612,17 @@ class RealtimeSession(ABC):
         if seed.is_empty:
             if config is not None:
                 await self.update_session(config)
+            audio_lossless = not seed.contains_unrecoverable_audio and not any(
+                w.code in ("audio_not_recoverable", "assistant_audio_not_replayable")
+                for w in seed.warnings
+            )
             report = HistoryReplayReport(
                 mode="none",
                 injected_item_count=0,
                 degraded_item_count=0,
                 summary_injected=False,
-                audio_lossless=True,
-                lossless=True,
+                audio_lossless=audio_lossless,
+                lossless=seed.lossless and len(seed.warnings) == 0 and audio_lossless,
                 warnings=seed.warnings,
                 seeded_call_ids=seed.seeded_call_ids,
             )
@@ -827,8 +831,9 @@ class RealtimeSession(ABC):
                 yield event
         except asyncio.CancelledError:
             self._close_reason = "cancelled"
-            if self._state not in ("closed", "failed"):
-                self._state = "closed"
+            # Do NOT falsely mark state="closed" while underlying transport is still open;
+            # callers must still be able to await session.close() / bridge.end_call() to
+            # cleanly close the WebSocket without leaking it.
             raise
         except Exception as exc:
             self._state = "failed"

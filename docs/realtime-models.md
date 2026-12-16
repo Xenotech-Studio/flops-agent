@@ -31,14 +31,22 @@ error classification:
   (`bridge.events()`), carrying a deterministic `idempotency_key` and canonical
   message `external_id`s. Methods like `send_text`, `submit_tool_result`, and
   `interrupt` never double-emit write-backs via both return values and `events()`.
+- `await bridge.end_call()` defaults to `emit_to_events=False`: it atomically
+  drains any undelivered write-backs plus terminal flushes into
+  `summary.final_write_backs` and marks them delivered so `events()` never
+  duplicates them — making `summary = await bridge.end_call(); break` inside
+  `async for ev in bridge.events():` lossless. Pass `emit_to_events=True` when
+  an external task ends a call whose active `events()` consumer will run to EOF.
 - Tool exchanges are flushed atomically as paired `tool_exchange` tuples
   `(assistant(tool_calls=[...]), tool_1, ..., tool_k)` so user barge-in during
   background tool execution never leaves non-adjacent `role="tool"` messages in
   the persisted `Session`.
 - `submit_tool_result` keeps `call_id` in `pending_tool_calls` until wire
-  delivery succeeds. Mid-flight transport failures set `delivery_uncertain=True`
-  and raise `ToolResultDeliveryAmbiguousError` on blind retry to avoid duplicate
-  side effects.
+  delivery succeeds, never sends `response.create` while another response is
+  active or when the originating response was cancelled/failed, and resolves
+  concurrent in-flight `end_call()` cleanly without double-counting or duplicate
+  writes. Mid-flight transport failures set `delivery_uncertain=True` and raise
+  `ToolResultDeliveryAmbiguousError` on blind retry.
 
 ## Provider Capability Matrix & Fidelity Limits
 
