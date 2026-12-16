@@ -41,10 +41,12 @@ Repository = "https://github.com/Xenotech-Studio/flops-agent"
 [project.optional-dependencies]
 # Bundled OpenAI-compatible streaming client.
 providers = ["httpx>=0.24"]
+# Bundled realtime WebSocket transport (OpenAI Realtime / Qwen Omni Realtime).
+realtime = ["websockets>=12"]
 # Tooling needed to verify this repository.
 test = ["pytest>=8"]
 # Complete local development environment. Pyright itself is installed by `npm ci`.
-dev = ["pytest>=8", "httpx>=0.24"]
+dev = ["pytest>=8", "httpx>=0.24", "websockets>=12"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

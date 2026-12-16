@@ -23,6 +23,46 @@ The ``engine``, ``entities``, ``seams``, ``providers``, ``crypto``, and
 """
 
 from .providers.openai import OpenAIStreamClient
+from .providers.openai_realtime import OpenAIRealtimeClient, OpenAIRealtimeSession
+from .providers.qwen_omni_realtime import QwenOmniRealtimeClient, QwenOmniRealtimeSession
+from .realtime import (
+    AudioFormat,
+    HistoryFidelityWarning,
+    HistoryReplayReport,
+    HistorySeedApplied,
+    InterruptionPolicy,
+    PendingToolCall,
+    RealtimeCallSummary,
+    RealtimeCapabilities,
+    RealtimeClient,
+    RealtimeErrorEvent,
+    RealtimeErrorPolicy,
+    RealtimeHistoryItem,
+    RealtimeHistoryMessage,
+    RealtimeHistorySeed,
+    RealtimeHistoryToolCall,
+    RealtimeHistoryToolResult,
+    RealtimeInputEvent,
+    RealtimeOutputEvent,
+    RealtimeSession,
+    RealtimeSessionBridge,
+    RealtimeSessionConfig,
+    RealtimeSessionEnded,
+    RealtimeSessionStarted,
+    RealtimeToolCallRequested,
+    RealtimeToolDefinition,
+    RealtimeToolResultRecorded,
+    RealtimeTransportFactory,
+    RealtimeWebSocket,
+    ResponseInterrupted,
+    SessionWriteBackEvent,
+    TranscriptionConfig,
+    TurnDetectionConfig,
+    WebSocketsTransportFactory,
+    build_realtime_history_seed,
+    format_history_as_instructions,
+    tool_definitions_from_schemas,
+)
 from .entities.contracts import (
     FinishStreamChunk,
     ProviderStreamChunk,
@@ -98,7 +138,7 @@ from .wire import WIRE_TYPES, WireCodec, DEFAULT_CODEC, event_to_wire, to_sse, d
 
 # Subpackages in __all__ must be real attributes; otherwise ``from flops_agent
 # import *`` and hasattr checks fail (lazy imports do not work here).
-from . import crypto, executor, tools  # noqa: E402,F401
+from . import crypto, executor, realtime, tools  # noqa: E402,F401
 
 __all__ = [
     "OpenAIStreamClient",
@@ -179,6 +219,46 @@ __all__ = [
     "delivery_to_sse",
     # Extension points
     "LLMStreamClient",
+    "RealtimeClient",
+    "RealtimeSession",
+    "RealtimeSessionBridge",
+    "RealtimeWebSocket",
+    "RealtimeTransportFactory",
+    "WebSocketsTransportFactory",
+    "OpenAIRealtimeClient",
+    "OpenAIRealtimeSession",
+    "QwenOmniRealtimeClient",
+    "QwenOmniRealtimeSession",
+    "AudioFormat",
+    "TranscriptionConfig",
+    "TurnDetectionConfig",
+    "RealtimeToolDefinition",
+    "tool_definitions_from_schemas",
+    "RealtimeSessionConfig",
+    "RealtimeCapabilities",
+    "RealtimeErrorPolicy",
+    "InterruptionPolicy",
+    "RealtimeInputEvent",
+    "RealtimeOutputEvent",
+    "RealtimeSessionStarted",
+    "RealtimeSessionEnded",
+    "RealtimeToolCallRequested",
+    "RealtimeToolResultRecorded",
+    "RealtimeErrorEvent",
+    "ResponseInterrupted",
+    "HistorySeedApplied",
+    "SessionWriteBackEvent",
+    "PendingToolCall",
+    "RealtimeCallSummary",
+    "HistoryFidelityWarning",
+    "HistoryReplayReport",
+    "RealtimeHistoryItem",
+    "RealtimeHistoryMessage",
+    "RealtimeHistoryToolCall",
+    "RealtimeHistoryToolResult",
+    "RealtimeHistorySeed",
+    "build_realtime_history_seed",
+    "format_history_as_instructions",
     "SessionStore",
     "ToolExecutor",
     "ToolContext",
@@ -202,6 +282,7 @@ __all__ = [
     # Subpackages
     "crypto",
     "executor",
+    "realtime",
     "tools",
 ]
 

@@ -1,0 +1,826 @@
+"""Base abstractions for realtime model clients, live sessions, and injectable transports.
+
+Counterpart to :class:`flops_agent.seams.llm_client.LLMStreamClient` (which models
+one-shot streaming chat completions). Realtime models operate over persistent
+bidirectional sessions where audio, text, images, transcripts, tool calls, and
+interruption signals flow concurrently in both directions.
+
+Boundary contract
+-----------------
+- ``RealtimeClient`` / ``RealtimeSession`` own connection lifecycle, bidirectional
+  typed event translation, capability reporting, and history-seed injection.
+- Products own credentials/key acquisition, BYOK routing, media gateway topology
+  (WebSocket relay vs WebRTC), persistence (``Database`` / ``Session``), and
+  mutual exclusion with turn-based ``Runtime`` / ``RunPool`` runs.
+- ``asyncio.CancelledError`` ALWAYS propagates unchanged, matching ``LLMStreamClient``.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import replace
+from typing import Any, List, Literal, Optional, Protocol, Tuple, cast, runtime_checkable
+
+from flops_agent.realtime.config import (
+    AudioFormat,
+    OutputModality,
+    RealtimeCapabilities,
+    RealtimeErrorPolicy,
+    RealtimeSessionConfig,
+)
+from flops_agent.realtime.events import (
+    AssistantAudioTruncateInput,
+    HistoryItemInject,
+    InputAudioAppend,
+    InputAudioClear,
+    InputAudioCommit,
+    InputImageAppend,
+    InputTextMessage,
+    OutputAudioClearInput,
+    RealtimeCloseReason,
+    RealtimeErrorEvent,
+    RealtimeInputEvent,
+    RealtimeOutputEvent,
+    RealtimeSessionEnded,
+    ResponseCancelInput,
+    ResponseCreateInput,
+    SessionUpdateInput,
+    ToolResultInput,
+)
+from flops_agent.realtime.history import (
+    HistoryFidelityWarning,
+    HistoryReplayMode,
+    HistoryReplayReport,
+    RealtimeHistoryItem,
+    RealtimeHistoryMessage,
+    RealtimeHistorySeed,
+    RealtimeHistoryToolCall,
+    RealtimeHistoryToolResult,
+    format_history_as_instructions,
+)
+from flops_agent.tools.schema import result_to_content
+
+RealtimeSessionState = Literal["idle", "connecting", "open", "closing", "closed", "failed"]
+
+
+class RealtimeError(RuntimeError):
+    """Base exception for realtime client/session operational errors."""
+
+
+class RealtimeSessionStateError(RealtimeError):
+    """Raised when an operation is invalid in the session's current lifecycle state."""
+
+
+class RealtimeSessionClosedError(RealtimeSessionStateError):
+    """Raised when attempting to send on a realtime session that is not open."""
+
+
+class RealtimeUnsupportedOperationError(RealtimeError):
+    """Raised when an input event requires a capability the active adapter does not support."""
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Injectable transport seam (keeps media/network topology pluggable & testable)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@runtime_checkable
+class RealtimeWebSocket(Protocol):
+    """Minimal async text-frame WebSocket transport seam used by realtime adapters."""
+
+    async def send_text(self, data: str) -> None:
+        """Send one UTF-8 JSON text frame."""
+        ...
+
+    async def recv_text(self) -> Optional[str]:
+        """Receive the next UTF-8 text frame, or ``None`` on clean EOF/close."""
+        ...
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        """Close the transport gracefully."""
+        ...
+
+    @property
+    def close_code(self) -> Optional[int]:
+        """WebSocket close code if closed, else ``None``."""
+        ...
+
+    @property
+    def close_reason(self) -> str:
+        """WebSocket close reason string if closed."""
+        ...
+
+
+@runtime_checkable
+class RealtimeTransportFactory(Protocol):
+    """Factory that opens a :class:`RealtimeWebSocket` connection."""
+
+    async def connect(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        subprotocols: Sequence[str] = (),
+        timeout: float = 30.0,
+    ) -> RealtimeWebSocket:
+        ...
+
+
+class _WebSocketsAdapter:
+    """Thin wrapper normalizing ``websockets`` client connections to :class:`RealtimeWebSocket`."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self._close_code: Optional[int] = None
+        self._close_reason: str = ""
+
+    async def send_text(self, data: str) -> None:
+        await self._conn.send(data)
+
+    async def recv_text(self) -> Optional[str]:
+        try:
+            frame: Any = await self._conn.recv()
+        except Exception as exc:
+            # Normalize ConnectionClosed from websockets across versions.
+            code = getattr(exc, "code", None)
+            rcvd = getattr(exc, "rcvd", None)
+            if code is None and rcvd is not None:
+                code = getattr(rcvd, "code", None)
+            reason = getattr(exc, "reason", None)
+            if reason is None and rcvd is not None:
+                reason = getattr(rcvd, "reason", "")
+            if type(exc).__name__.startswith("ConnectionClosed"):
+                self._close_code = int(code) if isinstance(code, int) else self._close_code
+                self._close_reason = str(reason or "")
+                if self._close_code in (1000, 1001):
+                    return None
+                raise
+            raise
+        if isinstance(frame, bytes):
+            return frame.decode("utf-8", errors="replace")
+        return str(frame)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self._close_code = code
+        self._close_reason = reason
+        await self._conn.close(code=code, reason=reason)
+
+    @property
+    def close_code(self) -> Optional[int]:
+        raw = getattr(self._conn, "close_code", None)
+        if isinstance(raw, int):
+            return raw
+        return self._close_code
+
+    @property
+    def close_reason(self) -> str:
+        raw = getattr(self._conn, "close_reason", None)
+        if isinstance(raw, str) and raw:
+            return raw
+        return self._close_reason
+
+
+class WebSocketsTransportFactory:
+    """Default :class:`RealtimeTransportFactory` backed by the optional ``websockets`` library.
+
+    Install with ``pip install "flops-agent[realtime]"`` or inject a custom
+    :class:`RealtimeTransportFactory` (for proxies, custom TLS, or tests).
+    """
+
+    def __init__(self, *, max_size: Optional[int] = 16 * 1024 * 1024) -> None:
+        self.max_size = max_size
+
+    async def connect(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        subprotocols: Sequence[str] = (),
+        timeout: float = 30.0,
+    ) -> RealtimeWebSocket:
+        try:
+            import websockets  # type: ignore[import-not-found]
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError(
+                'WebSocketsTransportFactory requires websockets: pip install "flops-agent[realtime]"'
+            ) from exc
+
+        connect_fn: Any = websockets.connect
+        sig = inspect.signature(connect_fn)
+        kwargs: dict[str, Any] = {
+            "open_timeout": timeout,
+            "max_size": self.max_size,
+        }
+        if subprotocols:
+            kwargs["subprotocols"] = list(subprotocols)
+        if "additional_headers" in sig.parameters:
+            kwargs["additional_headers"] = dict(headers)
+        elif "extra_headers" in sig.parameters:
+            kwargs["extra_headers"] = dict(headers)
+        conn = await connect_fn(url, **kwargs)
+        return _WebSocketsAdapter(conn)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  RealtimeSession & RealtimeClient abstract base classes
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class RealtimeSession(ABC):
+    """Base class for one live bidirectional realtime model session.
+
+    Subclasses implement the four protected wire primitives:
+    :meth:`_open`, :meth:`_send_event`, :meth:`_iter_raw_events`, and :meth:`_close`.
+    This base class enforces the lifecycle state machine, capability checks,
+    historical ``call_id`` isolation, ``CancelledError`` propagation, and
+    provider-aware history seeding.
+    """
+
+    def __init__(
+        self,
+        *,
+        provider: str,
+        model: str,
+        capabilities: RealtimeCapabilities,
+        error_policy: Optional[RealtimeErrorPolicy] = None,
+    ) -> None:
+        self._provider = provider
+        self._model = model
+        self._capabilities = capabilities
+        self._error_policy = error_policy or RealtimeErrorPolicy()
+        self._state: RealtimeSessionState = "idle"
+        self._close_reason: Optional[RealtimeCloseReason] = None
+        self._ended_emitted: bool = False
+        self._consuming_events: bool = False
+        self._seeded_call_ids: set[str] = set()
+        self._initial_history_report: Optional[HistoryReplayReport] = None
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def capabilities(self) -> RealtimeCapabilities:
+        return self._capabilities
+
+    @property
+    def error_policy(self) -> RealtimeErrorPolicy:
+        return self._error_policy
+
+    @property
+    def state(self) -> RealtimeSessionState:
+        return self._state
+
+    @property
+    def is_open(self) -> bool:
+        return self._state == "open"
+
+    @property
+    def close_reason(self) -> Optional[RealtimeCloseReason]:
+        return self._close_reason
+
+    @property
+    def seeded_call_ids(self) -> frozenset[str]:
+        """Historical tool ``call_id`` values injected into this session (never executable)."""
+        return frozenset(self._seeded_call_ids)
+
+    @property
+    def initial_history_report(self) -> Optional[HistoryReplayReport]:
+        """Fidelity report from the initial history seed applied at :meth:`RealtimeClient.connect`."""
+        return self._initial_history_report
+
+    # ── Lifecycle ────────────────────────────────────────────────────────────
+
+    async def open(self) -> None:
+        """Open the underlying realtime transport."""
+        if self._state == "open":
+            return
+        if self._state != "idle":
+            raise RealtimeSessionStateError(
+                f"Cannot open realtime session in state {self._state!r}"
+            )
+        self._state = "connecting"
+        try:
+            await self._open()
+        except asyncio.CancelledError:
+            self._state = "closed"
+            self._close_reason = "cancelled"
+            raise
+        except Exception:
+            self._state = "failed"
+            self._close_reason = "error"
+            raise
+        self._state = "open"
+
+    async def close(
+        self,
+        *,
+        reason: RealtimeCloseReason = "client_close",
+        code: int = 1000,
+        detail: str = "",
+    ) -> None:
+        """Close the realtime session idempotently."""
+        if self._state in ("closed", "failed"):
+            return
+        if self._state == "idle":
+            self._state = "closed"
+            self._close_reason = reason
+            return
+        self._state = "closing"
+        self._close_reason = reason
+        try:
+            await self._close(reason=reason, code=code, detail=detail)
+        finally:
+            self._state = "closed"
+
+    async def __aenter__(self) -> "RealtimeSession":
+        if self._state == "idle":
+            await self.open()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        reason: RealtimeCloseReason = "error" if exc_type is not None else "client_close"
+        await self.close(reason=reason)
+
+    # ── Bidirectional input ──────────────────────────────────────────────────
+
+    def _ensure_open(self) -> None:
+        if self._state != "open":
+            raise RealtimeSessionClosedError(
+                f"Realtime session is not open (state={self._state!r})"
+            )
+
+    def _validate_input_capability(self, event: RealtimeInputEvent) -> None:
+        caps = self._capabilities
+        if isinstance(event, InputAudioAppend) and not caps.supports_audio_input:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} does not support audio input"
+            )
+        if isinstance(event, InputImageAppend) and not caps.supports_image_input:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} does not support realtime image input"
+            )
+        if isinstance(event, InputTextMessage) and not caps.supports_text_input:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} does not support realtime text input"
+            )
+        if isinstance(event, AssistantAudioTruncateInput) and not caps.supports_item_truncate:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} ({caps.protocol_mode}) does not declare "
+                "support for conversation.item.truncate"
+            )
+        if isinstance(event, OutputAudioClearInput) and not caps.supports_output_audio_clear:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} ({caps.protocol_mode}) does not declare "
+                "support for output_audio_buffer.clear"
+            )
+        if isinstance(event, ResponseCancelInput) and not caps.supports_response_cancel:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} does not support response.cancel"
+            )
+        if isinstance(event, HistoryItemInject):
+            if not caps.supports_conversation_item_create:
+                raise RealtimeUnsupportedOperationError(
+                    f"Provider {self._provider!r} ({caps.protocol_mode}) does not support "
+                    "conversation.item.create history injection"
+                )
+            item = event.item
+            if isinstance(item, RealtimeHistoryMessage) and item.role == "assistant" and not caps.supports_assistant_text_item_create:
+                raise RealtimeUnsupportedOperationError(
+                    f"Provider {self._provider!r} ({caps.protocol_mode}) does not support "
+                    "injecting historical assistant message items"
+                )
+            if isinstance(item, RealtimeHistoryToolCall) and not caps.supports_function_call_item_create:
+                raise RealtimeUnsupportedOperationError(
+                    f"Provider {self._provider!r} ({caps.protocol_mode}) does not support "
+                    "injecting historical function_call items"
+                )
+            if isinstance(item, RealtimeHistoryToolResult) and not caps.supports_function_call_output_item_create:
+                raise RealtimeUnsupportedOperationError(
+                    f"Provider {self._provider!r} ({caps.protocol_mode}) does not support "
+                    "injecting historical function_call_output items"
+                )
+        if isinstance(event, ToolResultInput) and not caps.supports_function_call_output_item_create:
+            raise RealtimeUnsupportedOperationError(
+                f"Provider {self._provider!r} ({caps.protocol_mode}) does not support "
+                "submitting function_call_output items"
+            )
+
+    async def send(self, event: RealtimeInputEvent) -> None:
+        """Send one typed input event to the live realtime session."""
+        self._ensure_open()
+        self._validate_input_capability(event)
+        if isinstance(event, HistoryItemInject):
+            item = event.item
+            if isinstance(item, (RealtimeHistoryToolCall, RealtimeHistoryToolResult)):
+                self._seeded_call_ids.add(item.call_id)
+        await self._send_event(event)
+
+    # Convenience typed helpers over send()
+
+    async def update_session(self, config: RealtimeSessionConfig) -> None:
+        await self.send(SessionUpdateInput(config=config))
+
+    async def append_audio(self, audio: bytes, *, format: Optional[AudioFormat] = None) -> None:
+        await self.send(InputAudioAppend(audio=audio, format=format))
+
+    async def commit_audio(self) -> None:
+        await self.send(InputAudioCommit())
+
+    async def clear_audio(self) -> None:
+        await self.send(InputAudioClear())
+
+    async def append_image(
+        self,
+        image: bytes,
+        *,
+        mime_type: str = "image/jpeg",
+        detail: Literal["auto", "low", "high"] = "auto",
+    ) -> None:
+        await self.send(InputImageAppend(image=image, mime_type=mime_type, detail=detail))
+
+    async def send_text(
+        self,
+        text: str,
+        *,
+        role: Literal["user", "system"] = "user",
+        trigger_response: bool = True,
+    ) -> None:
+        await self.send(InputTextMessage(text=text, role=role, trigger_response=trigger_response))
+
+    async def inject_history_item(
+        self,
+        item: RealtimeHistoryItem,
+        *,
+        previous_item_id: Optional[str] = None,
+    ) -> None:
+        await self.send(HistoryItemInject(item=item, previous_item_id=previous_item_id))
+
+    async def submit_tool_result(
+        self,
+        call_id: str,
+        output: object,
+        *,
+        ok: bool = True,
+        tool_name: Optional[str] = None,
+        trigger_response: bool = True,
+    ) -> None:
+        await self.send(
+            ToolResultInput(
+                call_id=call_id,
+                output=result_to_content(output),
+                ok=ok,
+                tool_name=tool_name,
+                trigger_response=trigger_response,
+            )
+        )
+
+    async def request_response(
+        self,
+        *,
+        instructions: Optional[str] = None,
+        modalities: Optional[Tuple[OutputModality, ...]] = None,
+    ) -> None:
+        await self.send(ResponseCreateInput(instructions=instructions, modalities=modalities))
+
+    async def cancel_response(
+        self,
+        *,
+        response_id: Optional[str] = None,
+        reason: str = "user_interrupt",
+    ) -> None:
+        await self.send(ResponseCancelInput(response_id=response_id, reason=reason))
+
+    async def truncate_assistant_audio(
+        self,
+        item_id: str,
+        audio_end_ms: int,
+        *,
+        content_index: int = 0,
+    ) -> None:
+        await self.send(
+            AssistantAudioTruncateInput(
+                item_id=item_id,
+                audio_end_ms=audio_end_ms,
+                content_index=content_index,
+            )
+        )
+
+    async def clear_output_audio(self) -> None:
+        await self.send(OutputAudioClearInput())
+
+    # ── Provider-aware history seeding ───────────────────────────────────────
+
+    def _can_inject_item(self, item: RealtimeHistoryItem) -> bool:
+        caps = self._capabilities
+        if not caps.supports_conversation_item_create:
+            return False
+        if isinstance(item, RealtimeHistoryMessage):
+            if item.role == "assistant":
+                return caps.supports_assistant_text_item_create
+            return True
+        if isinstance(item, RealtimeHistoryToolCall):
+            return caps.supports_function_call_item_create
+        return caps.supports_function_call_output_item_create
+
+    async def inject_history_seed(
+        self,
+        seed: RealtimeHistorySeed,
+        *,
+        config: Optional[RealtimeSessionConfig] = None,
+    ) -> HistoryReplayReport:
+        """Apply ``seed`` (and optional ``config``) to this open session according to
+        :attr:`capabilities`, returning a fidelity :class:`HistoryReplayReport`.
+        """
+        self._ensure_open()
+        self._seeded_call_ids.update(seed.seeded_call_ids)
+        base_cfg = config or RealtimeSessionConfig()
+
+        if seed.is_empty:
+            if config is not None:
+                await self.update_session(config)
+            report = HistoryReplayReport(
+                mode="none",
+                injected_item_count=0,
+                degraded_item_count=0,
+                summary_injected=False,
+                audio_lossless=True,
+                lossless=True,
+                warnings=seed.warnings,
+                seeded_call_ids=seed.seeded_call_ids,
+            )
+            self._initial_history_report = report
+            return report
+
+        warnings: List[HistoryFidelityWarning] = list(seed.warnings)
+        caps = self._capabilities
+
+        use_instructions_only = (
+            caps.preferred_history_injection == "instructions_context"
+            or not caps.supports_conversation_item_create
+        )
+
+        if use_instructions_only:
+            merged_instructions = format_history_as_instructions(
+                seed,
+                base_instructions=base_cfg.instructions,
+                include_items=True,
+            )
+            await self.update_session(replace(base_cfg, instructions=merged_instructions))
+            if seed.items:
+                warnings.append(
+                    HistoryFidelityWarning(
+                        code="flattened_to_instructions",
+                        message=(
+                            f"Provider {self._provider!r} ({caps.protocol_mode}) uses "
+                            "instructions_context history injection; recent structured messages "
+                            "and tool history were flattened into session instructions."
+                        ),
+                        item_count=len(seed.items),
+                    )
+                )
+            report = HistoryReplayReport(
+                mode="instructions_context",
+                injected_item_count=0,
+                degraded_item_count=len(seed.items),
+                summary_injected=bool(seed.summary_text),
+                audio_lossless=False,
+                lossless=False,
+                warnings=tuple(warnings),
+                seeded_call_ids=seed.seeded_call_ids,
+            )
+            self._initial_history_report = report
+            return report
+
+        # Structured conversation-item path: separate supported items from items that must degrade.
+        injectable: List[RealtimeHistoryItem] = []
+        degraded: List[RealtimeHistoryItem] = []
+        for item in seed.items:
+            if self._can_inject_item(item):
+                injectable.append(item)
+            else:
+                degraded.append(item)
+
+        if degraded:
+            degraded_seed = RealtimeHistorySeed(
+                summary_text=seed.summary_text,
+                summary_covers_exclusive_end=seed.summary_covers_exclusive_end,
+                items=tuple(degraded),
+                total_source_messages=seed.total_source_messages,
+                included_start_index=seed.included_start_index,
+                warnings=(),
+                lossless=False,
+            )
+            merged_instructions = format_history_as_instructions(
+                degraded_seed,
+                base_instructions=base_cfg.instructions,
+                include_items=True,
+            )
+            warnings.append(
+                HistoryFidelityWarning(
+                    code="degraded_to_instructions",
+                    message=(
+                        f"{len(degraded)} historical item(s) could not be injected via "
+                        "conversation.item.create and were placed into session instructions."
+                    ),
+                    item_count=len(degraded),
+                )
+            )
+        elif seed.summary_text:
+            merged_instructions = format_history_as_instructions(
+                seed,
+                base_instructions=base_cfg.instructions,
+                include_items=False,
+            )
+        else:
+            merged_instructions = base_cfg.instructions
+
+        if config is not None or merged_instructions != base_cfg.instructions:
+            await self.update_session(replace(base_cfg, instructions=merged_instructions))
+
+        for item in injectable:
+            await self.inject_history_item(item)
+
+        mode: HistoryReplayMode = "mixed" if degraded else "conversation_items"
+        audio_lossless = not seed.contains_unrecoverable_audio and not any(
+            w.code in ("audio_not_recoverable", "assistant_audio_not_replayable") for w in warnings
+        )
+        report = HistoryReplayReport(
+            mode=mode,
+            injected_item_count=len(injectable),
+            degraded_item_count=len(degraded),
+            summary_injected=bool(seed.summary_text),
+            audio_lossless=audio_lossless,
+            lossless=len(warnings) == 0 and audio_lossless,
+            warnings=tuple(warnings),
+            seeded_call_ids=seed.seeded_call_ids,
+        )
+        self._initial_history_report = report
+        return report
+
+    # ── Bidirectional output stream ──────────────────────────────────────────
+
+    async def events(self) -> AsyncIterator[RealtimeOutputEvent]:
+        """Iterate normalized output events until the session terminates.
+
+        ``asyncio.CancelledError`` propagates unchanged. Guarantees at most one
+        terminal :class:`RealtimeSessionEnded` event.
+        """
+        if self._state == "idle":
+            raise RealtimeSessionStateError("Cannot iterate events before session.open()")
+        if self._consuming_events:
+            raise RealtimeSessionStateError("RealtimeSession.events() supports a single active consumer")
+        self._consuming_events = True
+        try:
+            async for event in self._iter_raw_events():
+                if isinstance(event, RealtimeSessionEnded):
+                    self._ended_emitted = True
+                    self._close_reason = event.reason
+                    if self._state not in ("closed", "failed"):
+                        self._state = "closed" if event.clean else "failed"
+                    yield event
+                    return
+                yield event
+        except asyncio.CancelledError:
+            self._close_reason = "cancelled"
+            if self._state not in ("closed", "failed"):
+                self._state = "closed"
+            raise
+        except Exception as exc:
+            self._state = "failed"
+            self._close_reason = "error"
+            classification = self._error_policy.classify_transport_error(exc)
+            yield RealtimeErrorEvent(
+                message=str(exc) or type(exc).__name__,
+                category=classification.category,
+                recoverable=classification.recoverable,
+                action=classification.action,
+                exc=exc,
+            )
+            if not self._ended_emitted:
+                self._ended_emitted = True
+                yield RealtimeSessionEnded(
+                    reason="error",
+                    detail=str(exc) or type(exc).__name__,
+                    clean=False,
+                )
+            return
+        finally:
+            self._consuming_events = False
+
+        if not self._ended_emitted:
+            self._ended_emitted = True
+            reason = self._close_reason or "server_close"
+            if self._state not in ("closed", "failed"):
+                self._state = "closed"
+            yield RealtimeSessionEnded(reason=reason, clean=(reason != "error"))
+
+    def __aiter__(self) -> AsyncIterator[RealtimeOutputEvent]:
+        return self.events()
+
+    # ── Subclass wire primitives ─────────────────────────────────────────────
+
+    @abstractmethod
+    async def _open(self) -> None:
+        ...
+
+    @abstractmethod
+    async def _send_event(self, event: RealtimeInputEvent) -> None:
+        ...
+
+    @abstractmethod
+    def _iter_raw_events(self) -> AsyncIterator[RealtimeOutputEvent]:
+        ...
+
+    @abstractmethod
+    async def _close(self, *, reason: RealtimeCloseReason, code: int, detail: str) -> None:
+        ...
+
+
+class RealtimeClient(ABC):
+    """Abstract base class for realtime model providers (counterpart to ``LLMStreamClient``).
+
+    Construct once with provider/model/transport settings; call :meth:`connect`
+    to start an isolated bidirectional :class:`RealtimeSession` for one call.
+    """
+
+    def __init__(
+        self,
+        *,
+        provider: str,
+        model: str,
+        capabilities: RealtimeCapabilities,
+        error_policy: Optional[RealtimeErrorPolicy] = None,
+    ) -> None:
+        self._provider = provider
+        self._model = model
+        self._capabilities = capabilities
+        self._error_policy = error_policy or RealtimeErrorPolicy()
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def capabilities(self) -> RealtimeCapabilities:
+        return self._capabilities
+
+    @property
+    def error_policy(self) -> RealtimeErrorPolicy:
+        return self._error_policy
+
+    @abstractmethod
+    def create_session(
+        self,
+        *,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> RealtimeSession:
+        """Create an unopened :class:`RealtimeSession` bound to this client."""
+        ...
+
+    async def connect(
+        self,
+        config: Optional[RealtimeSessionConfig] = None,
+        *,
+        history_seed: Optional[RealtimeHistorySeed] = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> RealtimeSession:
+        """Open a new :class:`RealtimeSession` and apply optional initial config and history seed."""
+        session = self.create_session(extra_headers=extra_headers)
+        await session.open()
+        try:
+            if history_seed is not None:
+                await session.inject_history_seed(history_seed, config=config)
+            elif config is not None:
+                await session.update_session(config)
+        except BaseException:
+            await session.close(reason="error")
+            raise
+        return session
+
+
+# Keep cast imported for strict typing consumers if needed.
+_ = cast
+
+__all__ = [
+    "RealtimeSessionState",
+    "RealtimeError",
+    "RealtimeSessionStateError",
+    "RealtimeSessionClosedError",
+    "RealtimeUnsupportedOperationError",
+    "RealtimeWebSocket",
+    "RealtimeTransportFactory",
+    "WebSocketsTransportFactory",
+    "RealtimeSession",
+    "RealtimeClient",
+]
