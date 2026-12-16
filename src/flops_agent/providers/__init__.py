@@ -11,9 +11,12 @@ from .openai_realtime import (
 )
 from .qwen_omni_realtime import (
     DEFAULT_QWEN_OMNI_REALTIME_URL,
+    DEFAULT_QWEN_TRANSCRIPTION_MODEL,
+    QWEN_MAX_IMAGE_BASE64_BYTES,
     QwenOmniRealtimeClient,
     QwenOmniRealtimeSession,
     QwenSessionSchemaMode,
+    QwenToolSchemaMode,
     qwen_omni_realtime_capabilities,
 )
 
@@ -25,7 +28,10 @@ __all__ = [
     "OpenAIRealtimeSession",
     "openai_realtime_capabilities",
     "DEFAULT_QWEN_OMNI_REALTIME_URL",
+    "DEFAULT_QWEN_TRANSCRIPTION_MODEL",
+    "QWEN_MAX_IMAGE_BASE64_BYTES",
     "QwenSessionSchemaMode",
+    "QwenToolSchemaMode",
     "QwenOmniRealtimeClient",
     "QwenOmniRealtimeSession",
     "qwen_omni_realtime_capabilities",

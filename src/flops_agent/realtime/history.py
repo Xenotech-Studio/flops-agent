@@ -8,21 +8,22 @@ Design principles
    assistant audio or reasoning traces. Every omission, trim, fallback to
    ``instructions``, or non-recoverable audio state is recorded explicitly in
    :class:`HistoryFidelityWarning` and :class:`HistoryReplayReport`.
-2. **Protocol-safe slicing**: Reuses
+2. **Protocol-safe slicing & atomic budget trimming**: Reuses
    :func:`flops_agent.engine.compaction.adjust_tail_start_for_tool_protocol` so
    recent-message windows never split in the middle of a ``tool_calls`` /
-   ``tool`` result exchange, and strips orphaned tool results with an explicit
-   warning.
+   ``tool`` result exchange, trims oldest complete turns atomically while
+   always keeping the newest complete unit, strips orphaned tool results, and
+   handles unanswered historical tool calls explicitly so providers never see
+   dangling ``function_call`` items.
 3. **Never re-execute historical tools**: Historical tool calls are converted to
    :class:`RealtimeHistoryToolCall` records carrying ``historical=True``; live
    adapters and bridges keep seeded ``call_id`` values separate from newly
    generated live tool calls.
 4. **Canonical Session compatibility**: Write-back helpers produce standard
    OpenAI/``flops_agent`` canonical message dicts (``role``, ``content``,
-   ``tool_calls``, ``tool_call_id``) plus an optional non-intrusive
-   ``realtime`` metadata dict ignored by ``stable_compaction`` digests, so
-   normal turn-based conversation resumes immediately after a call ends and a
-   subsequent call can re-ingest the combined history cleanly.
+   ``tool_calls``, ``tool_call_id``) plus deterministic ``external_id`` and an
+   optional non-intrusive ``realtime`` metadata dict ignored by
+   ``stable_compaction`` digests.
 """
 from __future__ import annotations
 
@@ -66,16 +67,20 @@ HistoryReplayMode = Literal[
     "instructions_context",
 ]
 
+DanglingToolCallPolicy = Literal["synthesize_abort", "drop", "keep"]
+
 WriteBackFidelity = Literal[
     "exact_text",
     "exact_structured",
     "asr_transcript_only",
     "pending_asr_transcript",
+    "asr_incomplete",
     "asr_failed",
     "assistant_transcript_only",
     "truncated_on_interrupt",
     "client_aligned_interrupt",
     "synthetic_abort",
+    "media_placeholder",
 ]
 
 
@@ -232,6 +237,46 @@ def _extract_tool_calls(msg: Mapping[str, Any]) -> List[Tuple[str, str, str]]:
     return out
 
 
+def _item_char_weight(item: RealtimeHistoryItem) -> int:
+    if isinstance(item, RealtimeHistoryMessage):
+        return len(item.text) + sum(len(img) for img in item.images)
+    if isinstance(item, RealtimeHistoryToolCall):
+        return len(item.name) + len(item.arguments)
+    return len(item.output)
+
+
+def _group_atomic_units(items: Sequence[RealtimeHistoryItem]) -> List[List[RealtimeHistoryItem]]:
+    """Group items into atomic units so budget trimming never tears a tool-call exchange
+    or leaves an empty list when items exist.
+    """
+    units: List[List[RealtimeHistoryItem]] = []
+    i = 0
+    n = len(items)
+    while i < n:
+        it = items[i]
+        if isinstance(it, RealtimeHistoryToolCall):
+            # Group contiguous tool calls (parallel batch) together with their following tool results.
+            unit: List[RealtimeHistoryItem] = []
+            batch_ids: set[str] = set()
+            while i < n and isinstance(items[i], RealtimeHistoryToolCall):
+                tc = cast(RealtimeHistoryToolCall, items[i])
+                unit.append(tc)
+                batch_ids.add(tc.call_id)
+                i += 1
+            while i < n and isinstance(items[i], RealtimeHistoryToolResult):
+                tr = cast(RealtimeHistoryToolResult, items[i])
+                if tr.call_id in batch_ids:
+                    unit.append(tr)
+                    i += 1
+                else:
+                    break
+            units.append(unit)
+        else:
+            units.append([it])
+            i += 1
+    return units
+
+
 def build_realtime_history_seed(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -242,6 +287,7 @@ def build_realtime_history_seed(
     projection_config: Optional[ProjectionConfig] = None,
     include_tool_history: bool = True,
     include_inline_images: bool = False,
+    dangling_tool_call_policy: DanglingToolCallPolicy = "synthesize_abort",
 ) -> RealtimeHistorySeed:
     """Build a :class:`RealtimeHistorySeed` from existing canonical ``Session.messages``.
 
@@ -259,12 +305,21 @@ def build_realtime_history_seed(
         recent_message_limit: Maximum number of recent canonical messages to
             consider (``None`` for all messages after summary boundary).
         max_history_chars: Soft character budget for the structured tail items.
+            Trimming pops oldest complete atomic units while always retaining at
+            least the newest complete unit.
         projection_config: Optional :class:`ProjectionConfig` used for soft
             trimming long tool results / user texts.
         include_tool_history: Whether to preserve structured tool calls and
             results in the seed.
         include_inline_images: Whether to retain ``data:image/...`` URIs on user
             messages instead of replacing them with text placeholders.
+        dangling_tool_call_policy: How to handle historical ``tool_calls`` that
+            have no matching ``role="tool"`` result in the window:
+            - ``"synthesize_abort"`` (default): pair each dangling call with a
+              synthetic aborted :class:`RealtimeHistoryToolResult` so realtime
+              providers neither reject dangling calls nor re-invoke old tools.
+            - ``"drop"``: drop the dangling historical tool call.
+            - ``"keep"``: preserve as-is (with warning only).
     """
     cfg = projection_config or ProjectionConfig()
     summary_text = (summary if summary is not None else (compaction.summary_text if compaction else None))
@@ -315,12 +370,10 @@ def build_realtime_history_seed(
 
     items: List[RealtimeHistoryItem] = []
     seen_call_ids: Dict[str, str] = {}
-    answered_call_ids: set[str] = set()
     contains_unrecoverable_audio = False
     reasoning_omitted_count = 0
     trimmed_count = 0
     media_degraded_count = 0
-    used_chars = 0
 
     for idx in range(start, total):
         msg = raw_msgs[idx]
@@ -362,7 +415,6 @@ def build_realtime_history_seed(
                 text = (text + "\n" if text else "") + f"[{img_count} image(s) omitted]"
             if text.strip():
                 items.append(RealtimeHistoryMessage(role="system", text=text, source_index=idx))
-                used_chars += len(text)
             continue
 
         if role == "user":
@@ -377,7 +429,9 @@ def build_realtime_history_seed(
                 else:
                     media_degraded_count += img_count
                     text = (text + "\n" if text else "") + f"[{img_count} image(s) omitted in realtime text replay]"
-            if cfg.user_msg_soft_trim_enabled and len(text) > cfg.user_latest_msg_min_chars:
+            # Respect framework compaction exemption for isMeta / is_system structured user companions.
+            is_exempt = cfg.user_soft_trim_exempt(msg) or bool(msg.get("is_system"))
+            if not is_exempt and cfg.user_msg_soft_trim_enabled and len(text) > cfg.user_latest_msg_min_chars:
                 trimmed = middle_omit_trim(text, cfg.user_latest_msg_min_chars)
                 if trimmed != text:
                     trimmed_count += 1
@@ -392,7 +446,6 @@ def build_realtime_history_seed(
                         from_realtime_call_id=from_call_id,
                     )
                 )
-                used_chars += len(text)
             continue
 
         if role == "assistant":
@@ -421,7 +474,6 @@ def build_realtime_history_seed(
                         heard_audio_end_ms=heard_ms,
                     )
                 )
-                used_chars += len(text)
 
             tool_calls = _extract_tool_calls(msg)
             if tool_calls and include_tool_history:
@@ -438,7 +490,6 @@ def build_realtime_history_seed(
                             source_index=idx,
                         )
                     )
-                    used_chars += len(tool_name) + len(args_str)
             continue
 
         if role == "tool":
@@ -460,7 +511,6 @@ def build_realtime_history_seed(
             trimmed_out = cfg.soft_trim_tool_text(raw_out, tool_name=tool_name)
             if trimmed_out != raw_out:
                 trimmed_count += 1
-            answered_call_ids.add(call_id)
             items.append(
                 RealtimeHistoryToolResult(
                     call_id=call_id,
@@ -469,52 +519,80 @@ def build_realtime_history_seed(
                     source_index=idx,
                 )
             )
-            used_chars += len(trimmed_out)
             continue
 
-    # Check for unanswered historical tool calls.
-    unanswered = [cid for cid in seen_call_ids if cid not in answered_call_ids]
-    if unanswered:
+    # Enforce overall max_history_chars by dropping oldest complete atomic units while ALWAYS
+    # retaining at least the newest complete unit (never trimming items down to empty!).
+    if max_history_chars > 0 and items:
+        units = _group_atomic_units(items)
+        unit_weights = [sum(_item_char_weight(it) for it in u) for u in units]
+        total_weight = sum(unit_weights)
+        dropped_items = 0
+        while total_weight > max_history_chars and len(units) > 1:
+            removed_unit = units.pop(0)
+            total_weight -= unit_weights.pop(0)
+            dropped_items += len(removed_unit)
+        if dropped_items > 0:
+            items = [it for u in units for it in u]
+            warnings.append(
+                HistoryFidelityWarning(
+                    code="content_trimmed",
+                    message=f"Dropped {dropped_items} oldest history item(s) to fit max_history_chars={max_history_chars}.",
+                    item_count=dropped_items,
+                )
+            )
+
+    # Now check unanswered historical tool calls on the RETAINED items (after budget trimming!).
+    retained_call_ids: Dict[str, RealtimeHistoryToolCall] = {
+        it.call_id: it for it in items if isinstance(it, RealtimeHistoryToolCall)
+    }
+    retained_result_ids: set[str] = {
+        it.call_id for it in items if isinstance(it, RealtimeHistoryToolResult)
+    }
+    unanswered_ids = [cid for cid in retained_call_ids if cid not in retained_result_ids]
+    if unanswered_ids:
+        unanswered_set = set(unanswered_ids)
+        if dangling_tool_call_policy == "synthesize_abort":
+            repaired: List[RealtimeHistoryItem] = []
+            for it in items:
+                repaired.append(it)
+                if isinstance(it, RealtimeHistoryToolCall) and it.call_id in unanswered_set:
+                    repaired.append(
+                        RealtimeHistoryToolResult(
+                            call_id=it.call_id,
+                            output=json.dumps(
+                                {
+                                    "aborted": True,
+                                    "reason": "unanswered_in_prior_history",
+                                    "tool_name": it.name,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            tool_name=it.name,
+                            source_index=it.source_index,
+                        )
+                    )
+            items = repaired
+            action_note = "paired with synthetic aborted tool output to prevent protocol errors or re-execution"
+        elif dangling_tool_call_policy == "drop":
+            items = [
+                it for it in items
+                if not (isinstance(it, RealtimeHistoryToolCall) and it.call_id in unanswered_set)
+            ]
+            action_note = "dropped from history seed"
+        else:
+            action_note = "retained as-is; realtime models may reject dangling function_call items"
+
         warnings.append(
             HistoryFidelityWarning(
                 code="unanswered_tool_call_detected",
                 message=(
-                    f"Historical window contains {len(unanswered)} unanswered tool call(s): "
-                    f"{', '.join(unanswered[:4])}; realtime models may reject dangling function_call items."
+                    f"Historical window contained {len(unanswered_ids)} unanswered tool call(s) "
+                    f"({', '.join(unanswered_ids[:4])}); {action_note}."
                 ),
-                item_count=len(unanswered),
+                item_count=len(unanswered_ids),
             )
         )
-
-    # Enforce overall max_history_chars by dropping oldest complete turns from the front of `items`.
-    if max_history_chars > 0 and used_chars > max_history_chars and len(items) > 1:
-        dropped = 0
-        while used_chars > max_history_chars and len(items) > 1:
-            removed = items.pop(0)
-            dropped += 1
-            if isinstance(removed, RealtimeHistoryMessage):
-                used_chars -= len(removed.text)
-            elif isinstance(removed, RealtimeHistoryToolCall):
-                used_chars -= len(removed.name) + len(removed.arguments)
-                # Also drop its paired tool result(s) so we never leave an orphaned output.
-                kept: List[RealtimeHistoryItem] = []
-                for it in items:
-                    if isinstance(it, RealtimeHistoryToolResult) and it.call_id == removed.call_id:
-                        used_chars -= len(it.output)
-                        dropped += 1
-                        continue
-                    kept.append(it)
-                items = kept
-            else:
-                used_chars -= len(removed.output)
-        if dropped > 0:
-            warnings.append(
-                HistoryFidelityWarning(
-                    code="content_trimmed",
-                    message=f"Dropped {dropped} oldest history item(s) to fit max_history_chars={max_history_chars}.",
-                    item_count=dropped,
-                )
-            )
 
     if contains_unrecoverable_audio:
         warnings.append(
@@ -604,7 +682,11 @@ def format_history_as_instructions(
                 tag = item.role.upper()
                 if item.interrupted:
                     tag += " (INTERRUPTED)"
-                lines.append(f"{tag}: {item.text}")
+                body = item.text
+                if item.images:
+                    img_note = f"[{len(item.images)} image(s) omitted in instructions context]"
+                    body = f"{body} {img_note}".strip()
+                lines.append(f"{tag}: {body}")
             elif isinstance(item, RealtimeHistoryToolCall):
                 lines.append(
                     f"ASSISTANT_TOOL_CALL [id={item.call_id}, name={item.name}]: {item.arguments}"
@@ -657,7 +739,7 @@ def make_user_transcript_message(
     call_id: str,
     item_id: Optional[str] = None,
     previous_item_id: Optional[str] = None,
-    modality: Literal["audio", "text"] = "audio",
+    modality: Literal["audio", "text", "image"] = "audio",
     fidelity: WriteBackFidelity = "asr_transcript_only",
 ) -> Dict[str, Any]:
     """Build a canonical user message for Session write-back."""
@@ -720,12 +802,15 @@ def make_assistant_tool_calls_message(
     call_id: str,
     response_id: Optional[str] = None,
     content: Optional[str] = None,
+    batch_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a canonical assistant ``tool_calls`` message compatible with ``Session`` and ``Runner``."""
+    ext_key = batch_id or response_id or (calls[0].id if calls and calls[0].id else "tc")
     return {
         "role": "assistant",
         "content": content,
         "tool_calls": [tool_call_to_openai(c) for c in calls],
+        "external_id": make_realtime_external_id(call_id, f"tc:{ext_key}"),
         REALTIME_META_KEY: {
             "call_id": call_id,
             "response_id": response_id,
@@ -750,6 +835,7 @@ def make_tool_result_message(
         "role": "tool",
         "tool_call_id": tool_call_id,
         "content": result_to_content(output),
+        "external_id": make_realtime_external_id(call_id, f"tr:{tool_call_id}"),
         REALTIME_META_KEY: {
             "call_id": call_id,
             "tool_name": tool_name,
@@ -762,14 +848,20 @@ def make_tool_result_message(
 
 
 def tool_call_from_realtime(call_id: str, name: str, arguments: str) -> ToolCall:
-    """Convert realtime tool call fields into a framework :class:`ToolCall`."""
-    return ToolCall(id=call_id, function=ToolFunction(name=name, arguments=arguments or "{}"))
+    """Convert realtime tool call fields into a framework :class:`ToolCall`.
+
+    Preserves ``arguments`` verbatim (never fabricates ``"{}"`` from an empty
+    string) so downstream argument validators can distinguish empty/truncated
+    arguments from an explicit empty object.
+    """
+    return ToolCall(id=call_id, function=ToolFunction(name=name, arguments=arguments))
 
 
 __all__ = [
     "REALTIME_META_KEY",
     "HistoryFidelityCode",
     "HistoryReplayMode",
+    "DanglingToolCallPolicy",
     "WriteBackFidelity",
     "HistoryFidelityWarning",
     "RealtimeHistoryMessage",

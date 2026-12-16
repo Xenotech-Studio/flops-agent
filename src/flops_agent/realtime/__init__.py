@@ -8,6 +8,7 @@ from .bridge import (
     PendingToolCall,
     RealtimeCallSummary,
     RealtimeSessionBridge,
+    ToolResultDeliveryAmbiguousError,
     UnknownToolCallError,
 )
 from .client import (
@@ -89,6 +90,7 @@ from .events import (
 )
 from .history import (
     REALTIME_META_KEY,
+    DanglingToolCallPolicy,
     HistoryFidelityCode,
     HistoryFidelityWarning,
     HistoryReplayMode,
@@ -128,6 +130,7 @@ __all__ = [
     "RealtimeCallSummary",
     "UnknownToolCallError",
     "DuplicateToolResultError",
+    "ToolResultDeliveryAmbiguousError",
     # Config & Policies
     "AudioEncoding",
     "OutputModality",
@@ -147,6 +150,7 @@ __all__ = [
     "InterruptionPolicy",
     # History & Fidelity
     "REALTIME_META_KEY",
+    "DanglingToolCallPolicy",
     "HistoryFidelityCode",
     "HistoryReplayMode",
     "WriteBackFidelity",

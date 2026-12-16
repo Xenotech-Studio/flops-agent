@@ -1,6 +1,6 @@
 """Session-aware realtime call bridge: history seeding, out-of-order ASR
-reconciliation, tool-call pairing, interruption handling, and product write-back
-seams.
+reconciliation, atomic tool-call pairing, interruption handling, and a single
+wakeable product write-back channel.
 
 Architectural boundary
 ----------------------
@@ -11,27 +11,36 @@ storage, encryption keys, or ``RunPool`` scheduling:
 1. **Read boundary**: Product supplies ``history_messages`` (e.g. from
    ``Database.load_messages`` / ``Session.messages``) plus optional
    ``CompactionRecord`` or summary text to :meth:`start`.
-2. **Write-back boundary**: As user speech, assistant speech/text, tool calls,
-   tool results, and interruptions happen, the bridge emits
-   :class:`SessionWriteBackEvent` frames carrying canonical OpenAI/``flops_agent``
-   message dicts, ``operation`` (``"append"`` or ``"replace"``), ``item_id``,
-   ``previous_item_id``, ``causal_index``, and explicit fidelity markers. The
-   product layer persists them via its own ``Database.append_messages`` /
-   ``Database.replace_message`` with its own authorization and ``keys``.
-3. **Concurrency boundary**: ``Runtime`` / ``RunPool`` enforces at most one
+2. **Single write-back channel**: All :class:`SessionWriteBackEvent` frames flow
+   through one wakeable async channel (:meth:`events`) carrying canonical
+   OpenAI/``flops_agent`` message dicts, ``operation`` (``"append"`` or
+   ``"replace"``), ``idempotency_key``, ``item_id``, ``previous_item_id``,
+   ``causal_index``, and explicit fidelity markers. Methods such as
+   :meth:`send_text`, :meth:`submit_tool_result`, and :meth:`interrupt` enqueue
+   their write-backs once into that channel and NEVER double-emit via both
+   return values and ``events()``.
+3. **Tool pairing & failure safety**:
+   - Pending tool calls stay in ``pending_tool_calls`` until wire delivery of
+     ``function_call_output`` succeeds. Pre-send errors stay retryable;
+     ambiguous transport errors mark ``delivery_uncertain=True`` and raise
+     :class:`ToolResultDeliveryAmbiguousError` on blind retry to prevent
+     duplicate side effects.
+   - Tool batches write back atomically as paired ``tool_exchange`` message
+     tuples ``(assistant(tool_calls=[...]), tool_1, ..., tool_k)`` so user
+     barge-in or concurrent turns NEVER split ``assistant(tool_calls)`` from
+     its ``role="tool"`` results.
+4. **Concurrency boundary**: ``Runtime`` / ``RunPool`` enforces at most one
    active turn-based ``Run`` per ``session_id``. The product layer coordinates
-   mutual exclusion between a realtime call and normal text runs on the same
-   ``session_id``.
+   mutual exclusion between a realtime call and normal text runs.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import uuid
-from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple, cast
 
 from flops_agent.engine.compaction import ProjectionConfig
 from flops_agent.entities.contracts import ToolCall, ToolOutcome
@@ -39,6 +48,7 @@ from flops_agent.realtime.client import (
     RealtimeClient,
     RealtimeError,
     RealtimeSession,
+    RealtimeSessionClosedError,
     RealtimeSessionStateError,
     RealtimeUnsupportedOperationError,
 )
@@ -48,6 +58,7 @@ from flops_agent.realtime.config import (
     RealtimeSessionConfig,
 )
 from flops_agent.realtime.events import (
+    AssistantAudioDelta,
     AssistantAudioDone,
     AssistantTextDelta,
     AssistantTextDone,
@@ -56,6 +67,7 @@ from flops_agent.realtime.events import (
     ConversationItemTruncated,
     HistorySeedApplied,
     InputAudioCommitted,
+    ProviderRawOutput,
     RealtimeCloseReason,
     RealtimeErrorEvent,
     RealtimeOutputEvent,
@@ -67,6 +79,7 @@ from flops_agent.realtime.events import (
     ResponseStarted,
     SessionWriteBackEvent,
     UserSpeechStarted,
+    UserTranscriptDelta,
     UserTranscriptDone,
     UserTranscriptFailed,
 )
@@ -94,7 +107,17 @@ class UnknownToolCallError(RealtimeError):
 
 
 class DuplicateToolResultError(RealtimeError):
-    """Raised when submitting a result more than once for the same ``call_id``."""
+    """Raised when submitting a result more than once (or concurrently) for the same ``call_id``."""
+
+
+class ToolResultDeliveryAmbiguousError(RealtimeError):
+    """Raised when retrying a ``call_id`` whose prior wire submission failed mid-flight.
+
+    The provider may have already accepted the ``function_call_output`` before
+    the transport failed. Blindly retrying risks duplicate execution or protocol
+    errors; callers must explicitly inspect state or opt in with
+    ``allow_retry_after_uncertain_delivery=True``.
+    """
 
 
 @dataclass
@@ -107,6 +130,9 @@ class PendingToolCall:
     response_id: Optional[str] = None
     item_id: Optional[str] = None
     causal_index: int = 0
+    batch_key: str = ""
+    #: True if a previous wire send failed after transmission began (delivery outcome unknown).
+    delivery_uncertain: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,6 +149,7 @@ class RealtimeCallSummary:
     tool_calls_completed: int
     tool_calls_aborted: int
     interruptions: int
+    #: Write-back events produced during ``end_call`` that were NOT already yielded by ``events()``.
     final_write_backs: Tuple[SessionWriteBackEvent, ...] = ()
 
 
@@ -136,11 +163,14 @@ class _AssistantTurnBuffer:
     response_id: Optional[str]
     causal_index: int
     modality: Literal["audio", "text"] = "audio"
+    content_index: int = 0
     chunks: List[str] = field(default_factory=_empty_str_list)
     finalized: bool = False
     emitted_external_id: Optional[str] = None
     interrupted: bool = False
+    client_aligned: bool = False
     heard_audio_end_ms: Optional[int] = None
+    has_audio: bool = False
 
     @property
     def text(self) -> str:
@@ -153,8 +183,32 @@ class _UserItemState:
     previous_item_id: Optional[str]
     causal_index: int
     anchored: bool = False
+    partial_chunks: List[str] = field(default_factory=_empty_str_list)
     completed_transcript: Optional[str] = None
     failed: bool = False
+    finalized_on_end: bool = False
+
+
+def _empty_pending_list() -> List[PendingToolCall]:
+    return []
+
+
+def _empty_result_dict() -> Dict[str, Dict[str, Any]]:
+    return {}
+
+
+@dataclass
+class _ToolBatch:
+    batch_key: str
+    response_id: Optional[str]
+    causal_index: int
+    calls: List[PendingToolCall] = field(default_factory=_empty_pending_list)
+    results: Dict[str, Dict[str, Any]] = field(default_factory=_empty_result_dict)
+    sealed: bool = False
+    flushed: bool = False
+
+    def all_answered(self) -> bool:
+        return bool(self.calls) and all(c.call_id in self.results for c in self.calls)
 
 
 class RealtimeSessionBridge:
@@ -162,8 +216,8 @@ class RealtimeSessionBridge:
 
     Emits all underlying :class:`RealtimeOutputEvent` values together with
     :class:`HistorySeedApplied`, :class:`SessionWriteBackEvent`,
-    :class:`RealtimeToolResultRecorded`, and :class:`ResponseInterrupted` seam
-    events for the product layer to handle.
+    :class:`RealtimeToolResultRecorded`, and :class:`ResponseInterrupted`
+    through one wakeable event stream (:meth:`events`).
     """
 
     def __init__(
@@ -183,29 +237,39 @@ class RealtimeSessionBridge:
 
         self._session: Optional[RealtimeSession] = None
         self._history_report: Optional[HistoryReplayReport] = None
-        self._seeded_call_ids: set[str] = set()
+        self._seeded_call_ids: Set[str] = set()
 
         # Causal ordering & deduplication state
         self._causal_seq: int = 0
+        self._wb_seq: int = 0
         self._user_items: Dict[str, _UserItemState] = {}
-        self._assistant_turns: Dict[str, _AssistantTurnBuffer] = {}
+        # Keyed by (base_key, modality, content_index) so dual-modality text+audio_transcript
+        # never concatenate into doubled text.
+        self._assistant_turns: Dict[Tuple[str, Literal["audio", "text"], int], _AssistantTurnBuffer] = {}
+        self._assistant_by_item_id: Dict[str, _AssistantTurnBuffer] = {}
+        self._active_anon_keys: Dict[Tuple[Literal["audio", "text"], int], str] = {}
+
+        # Active response & interruption isolation (never bleed previous turn into current turn!)
         self._active_response_id: Optional[str] = None
-        self._active_assistant_key: Optional[str] = None
-        self._last_assistant_item_id: Optional[str] = None
+        self._current_response_assistant_item_id: Optional[str] = None
+        self._current_response_assistant_key: Optional[Tuple[str, Literal["audio", "text"], int]] = None
+        self._last_completed_audio_item_id: Optional[str] = None
+        self._cancelled_response_ids: Set[str] = set()
 
-        # Tool call pairing & grouping state
-        self._seen_live_call_ids: set[str] = set()
+        # Tool call pairing & atomic batching state
+        self._seen_live_call_ids: Set[str] = set()
         self._pending_tools: Dict[str, PendingToolCall] = {}
-        self._completed_tool_ids: set[str] = set()
-        # Group parallel tool calls by response_id so one canonical assistant(tool_calls=[...])
-        # message precedes all its paired role="tool" messages.
-        self._response_tool_batches: Dict[str, List[PendingToolCall]] = {}
-        self._flushed_tool_batches: set[str] = set()
-        self._queued_tool_result_writebacks: Dict[str, List[SessionWriteBackEvent]] = {}
-        self._pending_auto_respond_batches: set[str] = set()
+        self._in_flight_tool_ids: Set[str] = set()
+        self._completed_tool_ids: Set[str] = set()
+        self._tool_batches: Dict[str, _ToolBatch] = {}
+        self._pending_auto_respond_batches: Set[str] = set()
 
-        # Synthesized events emitted asynchronously (e.g. from send_text / submit_tool_result / interrupt)
-        self._side_events: deque[RealtimeOutputEvent] = deque()
+        # Unified wakeable event channel (prevents double-emission, eager pump races, and lost side events)
+        self._side_queue: List[RealtimeOutputEvent] = []
+        self._side_wake: Optional[asyncio.Event] = None
+        self._events_consumer_active: bool = False
+        self._yielded_wb_keys: Set[str] = set()
+        self._all_emitted_wb_keys: Set[str] = set()
 
         # Accounting
         self._write_back_count: int = 0
@@ -239,9 +303,49 @@ class RealtimeSessionBridge:
         self._causal_seq += 1
         return idx
 
+    def _next_idempotency_key(self, tag: str) -> str:
+        seq = self._wb_seq
+        self._wb_seq += 1
+        return f"{self._call_id}:{tag}:{seq}"
+
     def _record_write_back(self, ev: SessionWriteBackEvent) -> SessionWriteBackEvent:
         self._write_back_count += 1
+        if ev.idempotency_key:
+            self._all_emitted_wb_keys.add(ev.idempotency_key)
         return ev
+
+    def _enqueue_event(self, ev: RealtimeOutputEvent) -> None:
+        self._side_queue.append(ev)
+        if self._side_wake is not None:
+            self._side_wake.set()
+
+    def _pop_side_events(self) -> List[RealtimeOutputEvent]:
+        if not self._side_queue:
+            return []
+        out = list(self._side_queue)
+        self._side_queue.clear()
+        if self._side_wake is not None:
+            self._side_wake.clear()
+        return out
+
+    def drain_undelivered_write_backs(self) -> Tuple[SessionWriteBackEvent, ...]:
+        """Collect any queued :class:`SessionWriteBackEvent` items not yet consumed by :meth:`events`.
+
+        Intended ONLY for callers that drive bridge methods without iterating
+        :meth:`events`. Each returned event is marked delivered so it will never
+        be emitted a second time.
+        """
+        out: List[SessionWriteBackEvent] = []
+        remaining: List[RealtimeOutputEvent] = []
+        for ev in self._side_queue:
+            if isinstance(ev, SessionWriteBackEvent):
+                if ev.idempotency_key not in self._yielded_wb_keys:
+                    self._yielded_wb_keys.add(ev.idempotency_key)
+                    out.append(ev)
+            else:
+                remaining.append(ev)
+        self._side_queue = remaining
+        return tuple(out)
 
     # ── Start / lifecycle ────────────────────────────────────────────────────
 
@@ -290,12 +394,12 @@ class RealtimeSessionBridge:
             seeded_call_ids=seed.seeded_call_ids,
         )
         self._history_report = report
-        self._side_events.append(HistorySeedApplied(report=report))
+        self._enqueue_event(HistorySeedApplied(report=report))
         return report
 
     def _require_open_session(self) -> RealtimeSession:
         if self._session is None or not self._session.is_open:
-            raise RealtimeSessionStateError("RealtimeSessionBridge does not have an open session")
+            raise RealtimeSessionClosedError("RealtimeSessionBridge does not have an open session")
         return self._session
 
     # ── Inbound media / text forwarding ──────────────────────────────────────
@@ -315,26 +419,71 @@ class RealtimeSessionBridge:
         *,
         mime_type: str = "image/jpeg",
         detail: Literal["auto", "low", "high"] = "auto",
-    ) -> None:
+        record_in_session: bool = False,
+        caption: str = "[Image frame sent during realtime call]",
+    ) -> Optional[str]:
+        """Forward an image/video frame to the realtime session.
+
+        By default ``record_in_session=False`` (continuous video frames should
+        not flood conversation history). Pass ``record_in_session=True`` for a
+        deliberate single image snapshot to emit a user placeholder write-back
+        event onto :meth:`events`.
+        """
         await self._require_open_session().append_image(image, mime_type=mime_type, detail=detail)
+        if record_in_session:
+            item_id = f"img_{uuid.uuid4().hex[:10]}"
+            causal = self._next_causal_index()
+            msg = make_user_transcript_message(
+                caption,
+                call_id=self._call_id,
+                item_id=item_id,
+                modality="image",
+                fidelity="media_placeholder",
+            )
+            wb = self._record_write_back(
+                SessionWriteBackEvent(
+                    session_id=self._session_id,
+                    call_id=self._call_id,
+                    record_kind="user_image_placeholder",
+                    messages=(msg,),
+                    fidelity="media_placeholder",
+                    operation="append",
+                    idempotency_key=self._next_idempotency_key(f"img:{item_id}"),
+                    causal_index=causal,
+                    item_id=item_id,
+                )
+            )
+            self._enqueue_event(wb)
+            return item_id
+        return None
 
     async def send_text(
         self,
         text: str,
         *,
         role: Literal["user", "system"] = "user",
+        item_id: Optional[str] = None,
         trigger_response: bool = True,
-    ) -> Optional[SessionWriteBackEvent]:
-        """Send a live text message during the call and emit a write-back event for user turns."""
+    ) -> str:
+        """Send a live text message during the call (passing ``item_id`` to the provider).
+
+        For ``role="user"``, enqueues one ``SessionWriteBackEvent`` onto
+        :meth:`events` (never double-emitted) and returns the ``item_id``.
+        """
         session = self._require_open_session()
-        item_id = f"txt_{uuid.uuid4().hex[:10]}"
-        await session.send_text(text, role=role, trigger_response=trigger_response)
+        resolved_id = item_id or f"txt_{uuid.uuid4().hex[:10]}"
+        await session.send_text(
+            text,
+            role=role,
+            item_id=resolved_id,
+            trigger_response=trigger_response,
+        )
         if role == "user":
             causal = self._next_causal_index()
             msg = make_user_transcript_message(
                 text,
                 call_id=self._call_id,
-                item_id=item_id,
+                item_id=resolved_id,
                 modality="text",
                 fidelity="exact_text",
             )
@@ -346,13 +495,13 @@ class RealtimeSessionBridge:
                     messages=(msg,),
                     fidelity="exact_text",
                     operation="append",
+                    idempotency_key=self._next_idempotency_key(f"txt:{resolved_id}"),
                     causal_index=causal,
-                    item_id=item_id,
+                    item_id=resolved_id,
                 )
             )
-            self._side_events.append(wb)
-            return wb
-        return None
+            self._enqueue_event(wb)
+        return resolved_id
 
     # ── Tool call pairing & execution seam ───────────────────────────────────
 
@@ -363,57 +512,92 @@ class RealtimeSessionBridge:
         *,
         ok: bool = True,
         trigger_response: Optional[bool] = None,
-    ) -> Tuple[RealtimeToolResultRecorded, Tuple[SessionWriteBackEvent, ...]]:
-        """Submit the product's tool output back to the realtime model and prepare
-        paired ``SessionWriteBackEvent`` record(s).
+        allow_retry_after_uncertain_delivery: bool = False,
+    ) -> RealtimeToolResultRecorded:
+        """Submit the product's tool output back to the realtime model.
 
-        Validates ``call_id`` against live pending calls (rejecting unknown,
-        historical, or duplicate submissions). When a single model response
-        issued multiple parallel tool calls and ``trigger_response is None``,
-        waits until all pending calls in that response finish before sending
-        ``response.create``.
+        Safety & single-channel semantics
+        ---------------------------------
+        - Never removes ``call_id`` from ``pending_tool_calls`` before wire
+          delivery of ``function_call_output`` succeeds.
+        - Rejects concurrent or duplicate submissions with
+          :class:`DuplicateToolResultError`.
+        - If a prior wire send failed mid-flight (delivery outcome unknown),
+          marks ``pending.delivery_uncertain = True`` and rejects blind retries
+          with :class:`ToolResultDeliveryAmbiguousError` unless the caller
+          explicitly opts in with ``allow_retry_after_uncertain_delivery=True``.
+        - Separates ``function_call_output`` delivery from ``response.create``
+          so a failure on ``response.create`` does NOT corrupt tool pairing.
+        - Emits :class:`RealtimeToolResultRecorded` and (once the batch is
+          complete and sealed) ONE atomic paired ``tool_exchange``
+          :class:`SessionWriteBackEvent` solely through :meth:`events`.
         """
         if call_id in self._completed_tool_ids:
             raise DuplicateToolResultError(f"Tool result already submitted for call_id={call_id!r}")
-        pending = self._pending_tools.pop(call_id, None)
+        if call_id in self._in_flight_tool_ids:
+            raise DuplicateToolResultError(
+                f"Tool result submission is already in flight for call_id={call_id!r}"
+            )
+        pending = self._pending_tools.get(call_id)
         if pending is None:
             raise UnknownToolCallError(f"No pending live tool call found for call_id={call_id!r}")
+        if pending.delivery_uncertain and not allow_retry_after_uncertain_delivery:
+            raise ToolResultDeliveryAmbiguousError(
+                f"Previous wire submission for call_id={call_id!r} failed mid-flight; "
+                "delivery outcome is uncertain. Inspect provider state or pass "
+                "allow_retry_after_uncertain_delivery=True to explicitly retry."
+            )
 
         session = self._require_open_session()
         output_str = result_to_content(output)
-        batch_key = pending.response_id or f"single:{call_id}"
 
-        # Determine whether any sibling calls in the same response are still pending,
-        # or whether the parent response is still actively streaming more tool calls.
-        siblings_remaining = any(
-            (p.response_id or f"single:{p.call_id}") == batch_key
-            for p in self._pending_tools.values()
-        )
-        parent_still_streaming = (
-            pending.response_id is not None and self._active_response_id == pending.response_id
-        )
-        if trigger_response is not None:
-            should_respond = trigger_response
-        elif self._policy.auto_respond_when_all_tools_done:
-            if siblings_remaining or parent_still_streaming:
-                should_respond = False
-                if parent_still_streaming:
-                    self._pending_auto_respond_batches.add(batch_key)
-            else:
-                should_respond = True
-        else:
-            should_respond = False
+        # Step A: Deliver function_call_output WITHOUT triggering response.create yet.
+        self._in_flight_tool_ids.add(call_id)
+        try:
+            await session.submit_tool_result(
+                call_id,
+                output_str,
+                ok=ok,
+                tool_name=pending.name,
+                trigger_response=False,
+            )
+        except (RealtimeUnsupportedOperationError, RealtimeSessionClosedError):
+            # Pre-send failure: nothing reached the wire; keep pending intact & retryable.
+            self._in_flight_tool_ids.discard(call_id)
+            raise
+        except BaseException:
+            # Wire failure / cancellation during send: keep pending intact so end_call()
+            # can still safely synthesize an abort, and mark delivery uncertain.
+            self._in_flight_tool_ids.discard(call_id)
+            pending.delivery_uncertain = True
+            raise
 
-        await session.submit_tool_result(
-            call_id,
-            output_str,
-            ok=ok,
-            tool_name=pending.name,
-            trigger_response=should_respond,
-        )
-
+        # Step A succeeded: atomically commit local pairing state.
+        self._in_flight_tool_ids.discard(call_id)
+        self._pending_tools.pop(call_id, None)
         self._completed_tool_ids.add(call_id)
         self._tool_calls_completed += 1
+
+        batch_key = pending.batch_key or pending.response_id or f"single:{call_id}"
+        batch = self._tool_batches.get(batch_key)
+        if batch is None:
+            batch = _ToolBatch(
+                batch_key=batch_key,
+                response_id=pending.response_id,
+                causal_index=pending.causal_index,
+                calls=[pending],
+                sealed=True,
+            )
+            self._tool_batches[batch_key] = batch
+
+        batch.results[call_id] = make_tool_result_message(
+            call_id,
+            output_str,
+            call_id=self._call_id,
+            tool_name=pending.name,
+            ok=ok,
+            fidelity="exact_structured",
+        )
 
         recorded = RealtimeToolResultRecorded(
             call_id=call_id,
@@ -421,41 +605,38 @@ class RealtimeSessionBridge:
             output=output_str,
             ok=ok,
         )
-        tool_wb = SessionWriteBackEvent(
-            session_id=self._session_id,
-            call_id=self._call_id,
-            record_kind="tool_result",
-            messages=(
-                make_tool_result_message(
-                    call_id,
-                    output_str,
-                    call_id=self._call_id,
-                    tool_name=pending.name,
-                    ok=ok,
-                    fidelity="exact_structured",
-                ),
-            ),
-            fidelity="exact_structured",
-            operation="append",
-            causal_index=self._next_causal_index(),
-            item_id=pending.item_id,
-            tool_call_id=call_id,
+        self._enqueue_event(recorded)
+
+        # Flush the atomic paired exchange only once the batch is sealed AND all sibling calls answered.
+        if batch.sealed and batch.all_answered() and not batch.flushed:
+            wb = self._flush_tool_batch_atomic(batch)
+            if wb is not None:
+                self._enqueue_event(wb)
+
+        # Step B: Decide whether to send response.create (ONLY after Step A succeeded!).
+        siblings_remaining = any(
+            (p.batch_key or p.response_id or f"single:{p.call_id}") == batch_key
+            for p in self._pending_tools.values()
         )
+        parent_still_streaming = (
+            pending.response_id is not None and self._active_response_id == pending.response_id
+        )
+        should_respond = False
+        if trigger_response is True:
+            should_respond = True
+        elif trigger_response is None and self._policy.auto_respond_when_all_tools_done:
+            if siblings_remaining:
+                should_respond = False
+            elif parent_still_streaming:
+                self._pending_auto_respond_batches.add(batch_key)
+                should_respond = False
+            else:
+                should_respond = True
 
-        emitted_wbs: List[SessionWriteBackEvent] = []
-        if batch_key in self._flushed_tool_batches or self._active_response_id != pending.response_id:
-            # Flush parent assistant(tool_calls=[...]) first if not yet emitted.
-            emitted_wbs.extend(self._flush_tool_batch(batch_key))
-            emitted_wbs.append(self._record_write_back(tool_wb))
-        else:
-            # Response is still streaming sibling tool calls; hold tool_result write-back
-            # until response.done flushes assistant(tool_calls=[...]) so OpenAI pairing order holds.
-            self._queued_tool_result_writebacks.setdefault(batch_key, []).append(tool_wb)
+        if should_respond:
+            await session.request_response()
 
-        self._side_events.append(recorded)
-        for wb in emitted_wbs:
-            self._side_events.append(wb)
-        return recorded, tuple(emitted_wbs)
+        return recorded
 
     async def dispatch_tool_call(
         self,
@@ -487,33 +668,58 @@ class RealtimeSessionBridge:
         heard_transcript: Optional[str] = None,
         item_id: Optional[str] = None,
         reason: str = "user_interrupt",
-    ) -> Tuple[ResponseInterrupted, Optional[SessionWriteBackEvent]]:
+    ) -> ResponseInterrupted:
         """Handle barge-in / user interruption.
 
-        Cancels any active model response, optionally sends
-        ``conversation.item.truncate`` when ``audio_end_ms`` is supplied and
-        supported by the provider, optionally clears server output audio buffer,
-        and emits an explicit interrupted assistant write-back record carrying
-        fidelity metadata (including ``transcript_may_exceed_heard_audio`` when
-        no client-aligned ``heard_transcript`` is available).
+        Safety guarantees
+        -----------------
+        - When a response is active, NEVER falls back to an older completed
+          turn's ``item_id`` if the current response has not yet emitted an
+          assistant ``item_id``.
+        - Only sends ``conversation.item.truncate`` when the target item is an
+          audio item (never truncates text-only items) and provider declares
+          ``supports_item_truncate``.
+        - Locks ``client_aligned`` when ``heard_transcript`` is supplied so
+          in-flight server ``AssistantTranscriptDone`` frames cannot overwrite
+          or wipe the client-aligned text.
+        - Emits :class:`ResponseInterrupted` and any resulting
+          :class:`SessionWriteBackEvent` solely through :meth:`events`.
         """
         session = self._require_open_session()
         target_response_id = self._active_response_id
-        target_item_id = item_id or self._active_assistant_key or self._last_assistant_item_id
-        if target_item_id and target_item_id.startswith("resp:"):
-            buf = self._assistant_turns.get(target_item_id)
-            target_item_id = buf.item_id if buf is not None else None
 
-        if target_response_id is not None and session.capabilities.supports_response_cancel:
+        # Resolve target item_id strictly without bleeding into an older completed turn.
+        if item_id is not None:
+            target_item_id: Optional[str] = item_id
+        elif self._active_response_id is not None:
+            target_item_id = self._current_response_assistant_item_id
+        else:
+            target_item_id = self._last_completed_audio_item_id
+
+        if (
+            target_response_id is not None
+            and target_response_id not in self._cancelled_response_ids
+            and session.capabilities.supports_response_cancel
+        ):
+            self._cancelled_response_ids.add(target_response_id)
             try:
                 await session.cancel_response(response_id=target_response_id, reason=reason)
             except RealtimeUnsupportedOperationError:
                 pass
 
+        # Locate buffer to verify modality before attempting audio truncation.
+        target_buf = self._find_assistant_buffer_for_interrupt(target_item_id)
+        is_audio_target = (
+            True
+            if target_buf is None
+            else (target_buf.modality == "audio" or target_buf.has_audio)
+        )
+
         truncation_supported = session.capabilities.supports_item_truncate
         if (
             audio_end_ms is not None
             and target_item_id
+            and is_audio_target
             and self._policy.truncate_assistant_audio_on_interrupt
         ):
             if truncation_supported:
@@ -523,6 +729,8 @@ class RealtimeSessionBridge:
                     truncation_supported = False
             else:
                 truncation_supported = False
+        elif not is_audio_target:
+            truncation_supported = False
 
         if (
             self._policy.clear_output_audio_buffer_on_interrupt
@@ -538,19 +746,20 @@ class RealtimeSessionBridge:
             response_id=target_response_id,
             item_id=target_item_id,
             reason=reason,
-            truncated_at_ms=audio_end_ms,
+            truncated_at_ms=audio_end_ms if is_audio_target else None,
             truncation_supported=truncation_supported,
         )
-        self._side_events.append(interrupted_event)
+        self._enqueue_event(interrupted_event)
 
         wb = self._finalize_interrupted_assistant_turn(
+            target_buf=target_buf,
             item_id=target_item_id,
-            audio_end_ms=audio_end_ms,
+            audio_end_ms=audio_end_ms if is_audio_target else None,
             heard_transcript=heard_transcript,
         )
         if wb is not None:
-            self._side_events.append(wb)
-        return interrupted_event, wb
+            self._enqueue_event(wb)
+        return interrupted_event
 
     # ── End call & cleanup for resuming normal conversation ──────────────────
 
@@ -561,14 +770,30 @@ class RealtimeSessionBridge:
         code: int = 1000,
         detail: str = "",
     ) -> RealtimeCallSummary:
-        """Close the realtime session and flush any incomplete turns or unanswered
-        tool calls so the product can safely resume normal text conversation on
-        the same ``Session``.
+        """Close the realtime session and flush any incomplete turns, unresolved
+        ASR placeholders, or unanswered tool calls so the product can safely
+        resume normal text conversation on the same ``Session``.
         """
-        final_write_backs = self._flush_all_on_end(reason=reason)
-        if self._session is not None and self._session.is_open:
+        final_wbs = self._flush_all_on_end(reason=reason)
+        if self._events_consumer_active:
+            for wb in final_wbs:
+                self._enqueue_event(wb)
+            undelivered: Tuple[SessionWriteBackEvent, ...] = ()
+        else:
+            # Combine any pre-stream undelivered write-backs with end-of-call flushes without duplicates.
+            pre = list(self.drain_undelivered_write_backs())
+            extra: List[SessionWriteBackEvent] = []
+            for wb in final_wbs:
+                if wb.idempotency_key not in self._yielded_wb_keys:
+                    self._yielded_wb_keys.add(wb.idempotency_key)
+                    extra.append(wb)
+            undelivered = tuple(pre + extra)
+
+        if self._session is not None and self._session.state not in ("closed", "idle"):
             await self._session.close(reason=reason, code=code, detail=detail)
-        self._ended = True
+        elif self._session is not None and self._session.state == "idle":
+            await self._session.close(reason=reason, code=code, detail=detail)
+
         return RealtimeCallSummary(
             call_id=self._call_id,
             session_id=self._session_id,
@@ -580,55 +805,124 @@ class RealtimeSessionBridge:
             tool_calls_completed=self._tool_calls_completed,
             tool_calls_aborted=self._tool_calls_aborted,
             interruptions=self._interruptions,
-            final_write_backs=tuple(final_write_backs),
+            final_write_backs=undelivered,
         )
 
-    # ── Event stream processing ──────────────────────────────────────────────
+    # ── Unified wakeable event stream ────────────────────────────────────────
 
-    def _drain_side_events(self) -> List[RealtimeOutputEvent]:
-        out: List[RealtimeOutputEvent] = []
-        while self._side_events:
-            out.append(self._side_events.popleft())
-        return out
+    def _should_yield_event(self, ev: RealtimeOutputEvent) -> bool:
+        if isinstance(ev, SessionWriteBackEvent):
+            if ev.idempotency_key and ev.idempotency_key in self._yielded_wb_keys:
+                return False
+            if ev.idempotency_key:
+                self._yielded_wb_keys.add(ev.idempotency_key)
+        return True
 
     async def events(self) -> AsyncIterator[RealtimeOutputEvent]:
         """Iterate all realtime events interleaved with bridge seam events.
 
+        Pulls one underlying session event at a time (preventing eager race-ahead
+        past inline handlers) while concurrently racing against an internal
+        wakeup signal so events enqueued by ``send_text``, ``submit_tool_result``,
+        ``interrupt``, and ``end_call`` wake the consumer immediately even while
+        the underlying WebSocket is idle, and are always drained before exit.
         ``asyncio.CancelledError`` propagates unchanged.
         """
         if self._session is None:
             raise RealtimeSessionStateError("Call bridge.start() before iterating bridge.events()")
+        if self._events_consumer_active:
+            raise RealtimeSessionStateError("RealtimeSessionBridge.events() supports a single active consumer")
 
-        for ev in self._drain_side_events():
-            yield ev
+        wake = asyncio.Event()
+        self._side_wake = wake
+        if self._side_queue:
+            wake.set()
+        self._events_consumer_active = True
 
-        async for event in self._session.events():
-            for ev in self._drain_side_events():
-                yield ev
+        session = self._session
+        session_iter = session.events().__aiter__()
+        next_task: Optional[asyncio.Task[RealtimeOutputEvent]] = None
+        wake_task: Optional[asyncio.Task[bool]] = None
 
-            # Filter/suppress any event that would accidentally re-execute a seeded historical tool.
-            if isinstance(event, RealtimeToolCallRequested):
-                if event.call_id in self._seeded_call_ids or event.call_id in self._seen_live_call_ids:
-                    continue
+        async def _next_event() -> RealtimeOutputEvent:
+            return await session_iter.__anext__()
 
-            # Update bridge state BEFORE yielding ``event`` so callers reacting
-            # inline inside ``async for ev in bridge.events():`` (e.g. calling
-            # ``submit_tool_result`` or ``interrupt``) observe up-to-date state.
-            derived = await self._handle_output_event(event)
-            yield event
+        try:
+            while True:
+                # 1. Always drain any already-queued side events first.
+                for side_ev in self._pop_side_events():
+                    if self._should_yield_event(side_ev):
+                        yield side_ev
 
-            for ev in derived:
-                yield ev
-            for ev in self._drain_side_events():
-                yield ev
+                # 2. Ensure one pending pull from the underlying session stream.
+                if next_task is None:
+                    next_task = asyncio.create_task(_next_event())
 
-        # Flush any leftover buffered turns/tool calls on unexpected disconnect / clean close.
-        if not self._ended:
-            for wb in self._flush_all_on_end(
-                reason=(self._session.close_reason or "server_close")
-            ):
-                yield wb
-            self._ended = True
+                # 3. Race session event against side-event wakeup (so concurrent callers wake idle loop!).
+                wake_task = asyncio.create_task(wake.wait())
+                done, _ = await asyncio.wait(
+                    {next_task, wake_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if wake_task in done:
+                    wake_task = None
+                    for side_ev in self._pop_side_events():
+                        if self._should_yield_event(side_ev):
+                            yield side_ev
+                else:
+                    wake_task.cancel()
+                    try:
+                        await wake_task
+                    except asyncio.CancelledError:
+                        pass
+                    wake_task = None
+
+                if next_task in done:
+                    completed = next_task
+                    next_task = None
+                    try:
+                        event = completed.result()
+                    except StopAsyncIteration:
+                        break
+
+                    if isinstance(event, RealtimeToolCallRequested):
+                        if event.call_id in self._seeded_call_ids or event.call_id in self._seen_live_call_ids:
+                            continue
+
+                    # Update bridge state BEFORE yielding ``event`` so inline handlers see consistent state.
+                    derived = await self._handle_output_event(event)
+                    if self._should_yield_event(event):
+                        yield event
+                    for d_ev in derived:
+                        if self._should_yield_event(d_ev):
+                            yield d_ev
+                    for side_ev in self._pop_side_events():
+                        if self._should_yield_event(side_ev):
+                            yield side_ev
+
+            # Drain any side events pushed just before EOF, then flush end-of-call cleanup.
+            for side_ev in self._pop_side_events():
+                if self._should_yield_event(side_ev):
+                    yield side_ev
+            for wb in self._flush_all_on_end(reason=(session.close_reason or "server_close")):
+                if self._should_yield_event(wb):
+                    yield wb
+            for side_ev in self._pop_side_events():
+                if self._should_yield_event(side_ev):
+                    yield side_ev
+        except asyncio.CancelledError:
+            raise
+        finally:
+            for t in (next_task, wake_task):
+                if t is not None and not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
+            self._events_consumer_active = False
+            self._side_wake = None
 
     def __aiter__(self) -> AsyncIterator[RealtimeOutputEvent]:
         return self.events()
@@ -638,15 +932,26 @@ class RealtimeSessionBridge:
     async def _handle_output_event(self, event: RealtimeOutputEvent) -> List[RealtimeOutputEvent]:
         emitted: List[RealtimeOutputEvent] = []
 
+        if isinstance(event, ProviderRawOutput):
+            if event.event_type == "response.output_item.added":
+                raw_item = event.payload.get("item")
+                if isinstance(raw_item, dict):
+                    item_dict = cast(Dict[str, Any], raw_item)
+                    if item_dict.get("type") == "message" and item_dict.get("role") == "assistant":
+                        raw_id = item_dict.get("id")
+                        if isinstance(raw_id, str) and raw_id:
+                            self._current_response_assistant_item_id = raw_id
+            return emitted
+
         if isinstance(event, UserSpeechStarted):
             if (
                 self._active_response_id is not None
+                and self._active_response_id not in self._cancelled_response_ids
                 and self._policy.cancel_active_response_on_user_speech
                 and self._session is not None
                 and self._session.is_open
             ):
-                # Trigger automatic server-side cancel on barge-in (without fabricating audio_end_ms;
-                # product can still call bridge.interrupt(audio_end_ms=...) with exact playback offset).
+                self._cancelled_response_ids.add(self._active_response_id)
                 try:
                     await self._session.cancel_response(
                         response_id=self._active_response_id,
@@ -658,7 +963,8 @@ class RealtimeSessionBridge:
                 emitted.append(
                     ResponseInterrupted(
                         response_id=self._active_response_id,
-                        item_id=self._last_assistant_item_id,
+                        # Never report a stale previous turn's item_id for the active response!
+                        item_id=self._current_response_assistant_item_id,
                         reason="user_speech_started",
                         truncated_at_ms=None,
                         truncation_supported=self._session.capabilities.supports_item_truncate,
@@ -676,7 +982,11 @@ class RealtimeSessionBridge:
                         causal_index=self._next_causal_index(),
                     )
                     self._user_items[event.item_id] = state
-                if self._policy.write_back_mode == "anchor_and_replace" and not state.anchored and state.completed_transcript is None:
+                if (
+                    self._policy.write_back_mode == "anchor_and_replace"
+                    and not state.anchored
+                    and state.completed_transcript is None
+                ):
                     state.anchored = True
                     msg = make_user_audio_placeholder_message(
                         call_id=self._call_id,
@@ -692,12 +1002,26 @@ class RealtimeSessionBridge:
                                 messages=(msg,),
                                 fidelity="pending_asr_transcript",
                                 operation="append",
+                                idempotency_key=self._next_idempotency_key(f"u_anchor:{event.item_id}"),
                                 causal_index=state.causal_index,
                                 item_id=event.item_id,
                                 previous_item_id=event.previous_item_id,
                             )
                         )
                     )
+            return emitted
+
+        if isinstance(event, UserTranscriptDelta):
+            if event.item_id:
+                state = self._user_items.get(event.item_id)
+                if state is None:
+                    state = _UserItemState(
+                        item_id=event.item_id,
+                        previous_item_id=None,
+                        causal_index=self._next_causal_index(),
+                    )
+                    self._user_items[event.item_id] = state
+                state.partial_chunks.append(event.delta)
             return emitted
 
         if isinstance(event, UserTranscriptDone):
@@ -710,10 +1034,14 @@ class RealtimeSessionBridge:
                     causal_index=self._next_causal_index(),
                 )
                 self._user_items[item_id] = state
-            # Deduplicate identical completed transcripts for the same item_id.
             if state.completed_transcript == event.transcript:
                 return emitted
-            was_anchored_or_emitted = state.anchored or state.completed_transcript is not None or state.failed
+            was_anchored_or_emitted = (
+                state.anchored
+                or state.completed_transcript is not None
+                or state.failed
+                or state.finalized_on_end
+            )
             state.completed_transcript = event.transcript
             state.failed = False
             fidelity: WriteBackFidelity = (
@@ -736,6 +1064,7 @@ class RealtimeSessionBridge:
                         messages=(msg,),
                         fidelity=fidelity,
                         operation="replace" if was_anchored_or_emitted else "append",
+                        idempotency_key=self._next_idempotency_key(f"u_done:{item_id}"),
                         causal_index=state.causal_index,
                         item_id=item_id,
                         previous_item_id=state.previous_item_id,
@@ -773,6 +1102,7 @@ class RealtimeSessionBridge:
                                 messages=(msg,),
                                 fidelity="asr_failed",
                                 operation="replace" if state.anchored else "append",
+                                idempotency_key=self._next_idempotency_key(f"u_fail:{item_id}"),
                                 causal_index=state.causal_index,
                                 item_id=item_id,
                                 previous_item_id=state.previous_item_id,
@@ -789,52 +1119,94 @@ class RealtimeSessionBridge:
 
         if isinstance(event, ResponseStarted):
             self._active_response_id = event.response_id
+            self._current_response_assistant_item_id = None
+            self._current_response_assistant_key = None
+            self._active_anon_keys.clear()
+            return emitted
+
+        if isinstance(event, AssistantAudioDelta):
+            key = self._assistant_buffer_key(event.item_id, event.response_id, "audio", event.content_index)
+            buf = self._get_or_create_assistant_buffer(
+                key, event.item_id, event.response_id, "audio", event.content_index
+            )
+            buf.has_audio = True
+            self._current_response_assistant_key = key
+            if event.item_id:
+                self._current_response_assistant_item_id = event.item_id
             return emitted
 
         if isinstance(event, (AssistantTranscriptDelta, AssistantTextDelta)):
-            key = self._assistant_buffer_key(event.item_id, event.response_id)
             modality: Literal["audio", "text"] = (
                 "audio" if isinstance(event, AssistantTranscriptDelta) else "text"
             )
-            buf = self._get_or_create_assistant_buffer(key, event.item_id, event.response_id, modality)
-            buf.chunks.append(event.delta)
-            self._active_assistant_key = key
+            key = self._assistant_buffer_key(event.item_id, event.response_id, modality, event.content_index)
+            buf = self._get_or_create_assistant_buffer(
+                key, event.item_id, event.response_id, modality, event.content_index
+            )
+            if modality == "audio":
+                buf.has_audio = True
+            if not buf.client_aligned:
+                buf.chunks.append(event.delta)
+            self._current_response_assistant_key = key
             if event.item_id:
-                self._last_assistant_item_id = event.item_id
+                self._current_response_assistant_item_id = event.item_id
             return emitted
 
         if isinstance(event, (AssistantTranscriptDone, AssistantTextDone)):
-            key = self._assistant_buffer_key(event.item_id, event.response_id)
             is_audio = isinstance(event, AssistantTranscriptDone)
+            modality = "audio" if is_audio else "text"
             text = event.transcript if isinstance(event, AssistantTranscriptDone) else event.text
+            key = self._assistant_buffer_key(event.item_id, event.response_id, modality, event.content_index)
             buf = self._get_or_create_assistant_buffer(
-                key,
-                event.item_id,
-                event.response_id,
-                "audio" if is_audio else "text",
+                key, event.item_id, event.response_id, modality, event.content_index
             )
+            if is_audio:
+                buf.has_audio = True
             if event.item_id:
-                self._last_assistant_item_id = event.item_id
-            # Deduplicate if already finalized with identical text.
+                self._current_response_assistant_item_id = event.item_id
+
+            # Guard 1: Never overwrite client-aligned interrupted text with late server done!
+            if buf.client_aligned:
+                return emitted
+            # Guard 2: Never wipe already-persisted/buffered interrupted text with empty post-cancel done!
+            if buf.interrupted and not text and buf.text:
+                return emitted
+            # Guard 3: Never replace an already-emitted interrupted transcript with a longer unheard server transcript!
+            if buf.interrupted and buf.emitted_external_id is not None:
+                return emitted
+            # Guard 4: Deduplicate dual-modality (text + audio_transcript) for the same item_id.
+            if event.item_id and event.item_id in self._assistant_by_item_id:
+                existing = self._assistant_by_item_id[event.item_id]
+                if existing is not buf:
+                    if existing.client_aligned or (existing.finalized and existing.text == text):
+                        buf.finalized = True
+                        return emitted
+            # Guard 5: Exact duplicate done on same buffer.
             if buf.finalized and buf.text == text:
                 return emitted
+
             buf.chunks = [text]
             was_emitted = buf.emitted_external_id is not None
             buf.finalized = True
-            fidelity = (
+            if is_audio and buf.item_id:
+                self._last_completed_audio_item_id = buf.item_id
+
+            fidelity: WriteBackFidelity = (
                 "truncated_on_interrupt"
                 if buf.interrupted
                 else ("assistant_transcript_only" if is_audio else "exact_text")
             )
-            item_id = buf.item_id or f"asst_{buf.causal_index}"
-            ext_id = make_realtime_external_id(self._call_id, item_id)
+            resolved_item_id = buf.item_id or f"asst_{buf.causal_index}"
+            ext_id = make_realtime_external_id(self._call_id, resolved_item_id)
             buf.emitted_external_id = ext_id
+            if buf.item_id:
+                self._assistant_by_item_id[buf.item_id] = buf
             msg = make_assistant_transcript_message(
                 text,
                 call_id=self._call_id,
-                item_id=item_id,
+                item_id=resolved_item_id,
                 response_id=buf.response_id,
-                modality="audio" if is_audio else "text",
+                modality=modality,
                 fidelity=fidelity,
                 interrupted=buf.interrupted,
                 heard_audio_end_ms=buf.heard_audio_end_ms,
@@ -853,9 +1225,10 @@ class RealtimeSessionBridge:
                         messages=(msg,),
                         fidelity=fidelity,
                         operation="replace" if was_emitted else "append",
+                        idempotency_key=self._next_idempotency_key(f"a_done:{resolved_item_id}"),
                         causal_index=buf.causal_index,
-                        item_id=item_id,
-                        replaces_item_id=item_id if was_emitted else None,
+                        item_id=resolved_item_id,
+                        replaces_item_id=resolved_item_id if was_emitted else None,
                         replaces_external_id=ext_id if was_emitted else None,
                         interrupted=buf.interrupted,
                         heard_audio_end_ms=buf.heard_audio_end_ms,
@@ -866,7 +1239,7 @@ class RealtimeSessionBridge:
             return emitted
 
         if isinstance(event, ConversationItemTruncated):
-            buf = self._assistant_turns.get(event.item_id)
+            buf = self._find_assistant_buffer_for_interrupt(event.item_id)
             if buf is not None:
                 buf.interrupted = True
                 buf.heard_audio_end_ms = event.audio_end_ms
@@ -874,20 +1247,37 @@ class RealtimeSessionBridge:
 
         if isinstance(event, RealtimeToolCallRequested):
             self._seen_live_call_ids.add(event.call_id)
+            resp_id = event.response_id or self._active_response_id
+            base_key = resp_id or f"single:{event.call_id}"
+            existing_batch = self._tool_batches.get(base_key)
+            if existing_batch is not None and existing_batch.flushed:
+                # Late sibling arrived after batch already flushed: open a new isolated batch so
+                # its assistant(tool_calls) is NEVER dropped and its tool result is NEVER orphaned!
+                batch_key = f"{base_key}:late:{event.call_id}"
+            else:
+                batch_key = base_key
+
             pending = PendingToolCall(
                 call_id=event.call_id,
                 name=event.name,
                 arguments=event.arguments,
-                response_id=event.response_id or self._active_response_id,
+                response_id=resp_id,
                 item_id=event.item_id,
                 causal_index=self._next_causal_index(),
+                batch_key=batch_key,
             )
             self._pending_tools[event.call_id] = pending
-            batch_key = pending.response_id or f"single:{event.call_id}"
-            self._response_tool_batches.setdefault(batch_key, []).append(pending)
-            # If response_id is absent (some providers omit it), flush immediately.
-            if pending.response_id is None:
-                emitted.extend(self._flush_tool_batch(batch_key))
+            batch = self._tool_batches.get(batch_key)
+            if batch is None:
+                batch = _ToolBatch(
+                    batch_key=batch_key,
+                    response_id=resp_id,
+                    causal_index=pending.causal_index,
+                    # If no response_id (or response is not actively streaming), seal immediately.
+                    sealed=(resp_id is None or self._active_response_id != resp_id),
+                )
+                self._tool_batches[batch_key] = batch
+            batch.calls.append(pending)
             return emitted
 
         if isinstance(event, ResponseDone):
@@ -895,29 +1285,42 @@ class RealtimeSessionBridge:
             if resp_id == self._active_response_id:
                 self._active_response_id = None
             # Flush partial assistant transcript if cancelled/incomplete before *.done arrived.
-            if event.status in ("cancelled", "incomplete") and self._active_assistant_key is not None:
-                buf = self._assistant_turns.get(self._active_assistant_key)
-                if buf is not None and not buf.finalized and buf.text:
+            if event.status in ("cancelled", "incomplete") and self._current_response_assistant_key is not None:
+                buf = self._assistant_turns.get(self._current_response_assistant_key)
+                if buf is not None and not buf.finalized and not buf.client_aligned and buf.text:
                     wb = self._finalize_interrupted_assistant_turn(
-                        item_id=buf.item_id or self._active_assistant_key,
+                        target_buf=buf,
+                        item_id=buf.item_id,
                         audio_end_ms=buf.heard_audio_end_ms,
                         heard_transcript=None,
                     )
                     if wb is not None:
                         emitted.append(wb)
-            self._active_assistant_key = None
-            # Flush any tool-call batch belonging to this completed response, followed by any
-            # queued tool_result write-backs that arrived before response.done.
+            self._current_response_assistant_key = None
+            self._current_response_assistant_item_id = None
+            self._active_anon_keys.clear()
+
             if resp_id is not None:
-                emitted.extend(self._flush_tool_batch(resp_id))
+                # Seal tool batch for this response; flush atomically if all calls are already answered.
+                batch = self._tool_batches.get(resp_id)
+                if batch is not None:
+                    batch.sealed = True
+                    if batch.all_answered() and not batch.flushed:
+                        wb = self._flush_tool_batch_atomic(batch)
+                        if wb is not None:
+                            emitted.append(wb)
+
+                # CRITICAL: Only auto-trigger response.create when ResponseDone is "completed"!
+                # On cancelled/failed/incomplete responses, discard without firing a conflicting response.
                 if resp_id in self._pending_auto_respond_batches:
                     self._pending_auto_respond_batches.discard(resp_id)
-                    still_pending = any(
-                        (p.response_id or f"single:{p.call_id}") == resp_id
-                        for p in self._pending_tools.values()
-                    )
-                    if not still_pending and self._session is not None and self._session.is_open:
-                        await self._session.request_response()
+                    if event.status == "completed":
+                        still_pending = any(
+                            (p.batch_key or p.response_id or f"single:{p.call_id}") == resp_id
+                            for p in self._pending_tools.values()
+                        )
+                        if not still_pending and self._session is not None and self._session.is_open:
+                            await self._session.request_response()
             return emitted
 
         if isinstance(event, (AssistantAudioDone, RealtimeErrorEvent, RealtimeSessionEnded)):
@@ -925,19 +1328,32 @@ class RealtimeSessionBridge:
 
         return emitted
 
-    def _assistant_buffer_key(self, item_id: Optional[str], response_id: Optional[str]) -> str:
-        if item_id:
-            return item_id
-        if response_id:
-            return f"resp:{response_id}"
-        return f"anon:{self._causal_seq}"
-
-    def _get_or_create_assistant_buffer(
+    def _assistant_buffer_key(
         self,
-        key: str,
         item_id: Optional[str],
         response_id: Optional[str],
         modality: Literal["audio", "text"],
+        content_index: int,
+    ) -> Tuple[str, Literal["audio", "text"], int]:
+        if item_id:
+            return (item_id, modality, content_index)
+        if response_id:
+            return (f"resp:{response_id}", modality, content_index)
+        # Anonymous stream (no item_id and no response_id): reuse active key for this turn!
+        anon_slot = (modality, content_index)
+        existing = self._active_anon_keys.get(anon_slot)
+        if existing is None:
+            existing = f"anon:{self._causal_seq}"
+            self._active_anon_keys[anon_slot] = existing
+        return (existing, modality, content_index)
+
+    def _get_or_create_assistant_buffer(
+        self,
+        key: Tuple[str, Literal["audio", "text"], int],
+        item_id: Optional[str],
+        response_id: Optional[str],
+        modality: Literal["audio", "text"],
+        content_index: int,
     ) -> _AssistantTurnBuffer:
         buf = self._assistant_turns.get(key)
         if buf is None:
@@ -946,6 +1362,8 @@ class RealtimeSessionBridge:
                 response_id=response_id or self._active_response_id,
                 causal_index=self._next_causal_index(),
                 modality=modality,
+                content_index=content_index,
+                has_audio=(modality == "audio"),
             )
             self._assistant_turns[key] = buf
         else:
@@ -953,20 +1371,33 @@ class RealtimeSessionBridge:
                 buf.item_id = item_id
             if response_id and not buf.response_id:
                 buf.response_id = response_id
+        if item_id and item_id not in self._assistant_by_item_id:
+            self._assistant_by_item_id[item_id] = buf
         return buf
+
+    def _find_assistant_buffer_for_interrupt(
+        self, target_item_id: Optional[str]
+    ) -> Optional[_AssistantTurnBuffer]:
+        if target_item_id:
+            # Prefer audio modality buffer for that item_id if present.
+            for (k_base, k_mod, _), buf in self._assistant_turns.items():
+                if k_base == target_item_id and k_mod == "audio":
+                    return buf
+            if target_item_id in self._assistant_by_item_id:
+                return self._assistant_by_item_id[target_item_id]
+        if self._current_response_assistant_key is not None:
+            return self._assistant_turns.get(self._current_response_assistant_key)
+        return None
 
     def _finalize_interrupted_assistant_turn(
         self,
         *,
+        target_buf: Optional[_AssistantTurnBuffer],
         item_id: Optional[str],
         audio_end_ms: Optional[int],
         heard_transcript: Optional[str],
     ) -> Optional[SessionWriteBackEvent]:
-        buf: Optional[_AssistantTurnBuffer] = None
-        if item_id and item_id in self._assistant_turns:
-            buf = self._assistant_turns[item_id]
-        elif self._active_assistant_key and self._active_assistant_key in self._assistant_turns:
-            buf = self._assistant_turns[self._active_assistant_key]
+        buf = target_buf or self._find_assistant_buffer_for_interrupt(item_id)
         if buf is None:
             return None
 
@@ -974,25 +1405,33 @@ class RealtimeSessionBridge:
         if audio_end_ms is not None:
             buf.heard_audio_end_ms = audio_end_ms
 
-        text = heard_transcript if heard_transcript is not None else buf.text
+        if heard_transcript is not None:
+            buf.chunks = [heard_transcript]
+            buf.client_aligned = True
+            text = heard_transcript
+        else:
+            text = buf.text
+
         if not text and buf.emitted_external_id is None:
             return None
 
         was_emitted = buf.emitted_external_id is not None
         buf.finalized = True
-        resolved_item_id = buf.item_id or f"asst_{buf.causal_index}"
+        resolved_item_id = buf.item_id or item_id or f"asst_{buf.causal_index}"
         ext_id = make_realtime_external_id(self._call_id, resolved_item_id)
         buf.emitted_external_id = ext_id
+        if buf.item_id:
+            self._assistant_by_item_id[buf.item_id] = buf
         fidelity: WriteBackFidelity = (
             "client_aligned_interrupt"
-            if heard_transcript is not None
+            if buf.client_aligned
             else (
                 "truncated_on_interrupt"
                 if self._policy.mark_interrupted_transcript_fidelity
                 else "assistant_transcript_only"
             )
         )
-        may_exceed = heard_transcript is None
+        may_exceed = not buf.client_aligned
         msg = make_assistant_transcript_message(
             text,
             call_id=self._call_id,
@@ -1012,6 +1451,7 @@ class RealtimeSessionBridge:
                 messages=(msg,),
                 fidelity=fidelity,
                 operation="replace" if was_emitted else "append",
+                idempotency_key=self._next_idempotency_key(f"a_int:{resolved_item_id}"),
                 causal_index=buf.causal_index,
                 item_id=resolved_item_id,
                 replaces_item_id=resolved_item_id if was_emitted else None,
@@ -1022,99 +1462,154 @@ class RealtimeSessionBridge:
             )
         )
 
-    def _flush_tool_batch(self, batch_key: str) -> List[SessionWriteBackEvent]:
+    def _flush_tool_batch_atomic(self, batch: _ToolBatch) -> Optional[SessionWriteBackEvent]:
+        """Emit ONE atomic paired ``tool_exchange`` write-back containing
+        ``(assistant(tool_calls=[...]), tool_1, ..., tool_k)`` so Session always
+        preserves strict OpenAI/DashScope adjacency.
+        """
+        if batch.flushed or not batch.calls:
+            return None
+        batch.flushed = True
+        tc_objs = [tool_call_from_realtime(c.call_id, c.name, c.arguments) for c in batch.calls]
+        assistant_msg = make_assistant_tool_calls_message(
+            tc_objs,
+            call_id=self._call_id,
+            response_id=batch.response_id,
+            batch_id=batch.batch_key,
+        )
+        ordered_msgs: List[Dict[str, Any]] = [assistant_msg]
+        has_abort = False
+        for c in batch.calls:
+            t_msg = batch.results.get(c.call_id)
+            if t_msg is not None:
+                ordered_msgs.append(t_msg)
+                rt_meta = cast(Dict[str, Any], t_msg.get("realtime") or {})
+                if rt_meta.get("fidelity") == "synthetic_abort":
+                    has_abort = True
+        fidelity: WriteBackFidelity = "synthetic_abort" if has_abort else "exact_structured"
+        return self._record_write_back(
+            SessionWriteBackEvent(
+                session_id=self._session_id,
+                call_id=self._call_id,
+                record_kind="tool_exchange",
+                messages=tuple(ordered_msgs),
+                fidelity=fidelity,
+                operation="append",
+                idempotency_key=self._next_idempotency_key(f"tx:{batch.batch_key}"),
+                causal_index=batch.causal_index,
+                tool_call_id=batch.calls[0].call_id,
+            )
+        )
+
+    def _flush_all_on_end(self, *, reason: RealtimeCloseReason) -> List[SessionWriteBackEvent]:
+        if self._ended:
+            return []
+        self._ended = True
         out: List[SessionWriteBackEvent] = []
-        if batch_key not in self._flushed_tool_batches:
-            calls = self._response_tool_batches.get(batch_key)
-            if calls:
-                self._flushed_tool_batches.add(batch_key)
-                tc_objs = [tool_call_from_realtime(c.call_id, c.name, c.arguments) for c in calls]
-                msg = make_assistant_tool_calls_message(
-                    tc_objs,
+
+        # 1. Finalize any anchored unresolved user ASR placeholders so Session never
+        #    keeps a dangling empty content="" placeholder after hangup.
+        for item_id, state in list(self._user_items.items()):
+            if state.anchored and state.completed_transcript is None and not state.failed and not state.finalized_on_end:
+                state.finalized_on_end = True
+                partial = "".join(state.partial_chunks).strip()
+                if partial:
+                    content = partial
+                    record_kind: Literal["user_transcript", "user_transcript_failed"] = "user_transcript"
+                else:
+                    content = f"[User audio transcription incomplete: call ended ({reason}) before ASR finished]"
+                    record_kind = "user_transcript_failed"
+                msg = make_user_transcript_message(
+                    content,
                     call_id=self._call_id,
-                    response_id=calls[0].response_id,
+                    item_id=item_id,
+                    previous_item_id=state.previous_item_id,
+                    modality="audio",
+                    fidelity="asr_incomplete",
                 )
                 out.append(
                     self._record_write_back(
                         SessionWriteBackEvent(
                             session_id=self._session_id,
                             call_id=self._call_id,
-                            record_kind="assistant_tool_calls",
+                            record_kind=record_kind,
                             messages=(msg,),
-                            fidelity="exact_structured",
-                            operation="append",
-                            causal_index=calls[0].causal_index,
-                            tool_call_id=calls[0].call_id,
+                            fidelity="asr_incomplete",
+                            operation="replace",
+                            idempotency_key=self._next_idempotency_key(f"u_end:{item_id}"),
+                            causal_index=state.causal_index,
+                            item_id=item_id,
+                            previous_item_id=state.previous_item_id,
+                            replaces_item_id=item_id,
+                            replaces_external_id=make_realtime_external_id(self._call_id, item_id),
                         )
                     )
                 )
-        queued = self._queued_tool_result_writebacks.pop(batch_key, [])
-        for wb in queued:
-            out.append(self._record_write_back(wb))
-        return out
 
-    def _flush_all_on_end(self, *, reason: RealtimeCloseReason) -> List[SessionWriteBackEvent]:
-        out: List[SessionWriteBackEvent] = []
-        # 1. Flush any unfinished assistant turn buffer as interrupted.
-        for key, buf in list(self._assistant_turns.items()):
-            if not buf.finalized and buf.text:
-                wb = self._finalize_interrupted_assistant_turn(
-                    item_id=buf.item_id or key,
-                    audio_end_ms=buf.heard_audio_end_ms,
-                    heard_transcript=None,
-                )
+        # 2. Flush any unfinished assistant turn buffer as interrupted (deduplicated per item_id).
+        flushed_item_ids: Set[str] = set()
+        for _, buf in list(self._assistant_turns.items()):
+            if buf.finalized or not buf.text:
+                continue
+            if buf.item_id and buf.item_id in flushed_item_ids:
+                buf.finalized = True
+                continue
+            wb = self._finalize_interrupted_assistant_turn(
+                target_buf=buf,
+                item_id=buf.item_id,
+                audio_end_ms=buf.heard_audio_end_ms,
+                heard_transcript=None,
+            )
+            if wb is not None:
+                if buf.item_id:
+                    flushed_item_ids.add(buf.item_id)
+                out.append(wb)
+
+        # 3. Synthesize aborted tool results for any still-pending calls and atomically flush
+        #    every unflushed tool batch so normal text chat resumes with 100% valid pairing.
+        for batch in list(self._tool_batches.values()):
+            if batch.flushed:
+                continue
+            batch.sealed = True
+            for call in batch.calls:
+                if call.call_id in batch.results:
+                    continue
+                self._pending_tools.pop(call.call_id, None)
+                if self._policy.synthesize_aborted_tool_results_on_call_end:
+                    self._tool_calls_aborted += 1
+                    payload = json.dumps(
+                        {
+                            "aborted": True,
+                            "reason": (
+                                f"realtime_call_ended_uncertain_delivery:{reason}"
+                                if call.delivery_uncertain
+                                else f"realtime_call_ended:{reason}"
+                            ),
+                            "tool_name": call.name,
+                            "delivery_uncertain": call.delivery_uncertain,
+                        },
+                        ensure_ascii=False,
+                    )
+                    batch.results[call.call_id] = make_tool_result_message(
+                        call.call_id,
+                        payload,
+                        call_id=self._call_id,
+                        tool_name=call.name,
+                        ok=False,
+                        fidelity="synthetic_abort",
+                    )
+            if batch.all_answered() or not self._policy.synthesize_aborted_tool_results_on_call_end:
+                wb = self._flush_tool_batch_atomic(batch)
                 if wb is not None:
                     out.append(wb)
 
-        # 2. Flush any unflushed tool-call batches before handling unanswered tool calls.
-        for batch_key in list(self._response_tool_batches.keys()):
-            if batch_key not in self._flushed_tool_batches or batch_key in self._queued_tool_result_writebacks:
-                out.extend(self._flush_tool_batch(batch_key))
-
-        # 3. Handle still-pending tool calls so normal text chat resumption won't hit orphaned tool_calls.
-        if self._pending_tools and self._policy.synthesize_aborted_tool_results_on_call_end:
-            for call_id, pending in list(self._pending_tools.items()):
-                self._pending_tools.pop(call_id, None)
-                self._tool_calls_aborted += 1
-                payload = json.dumps(
-                    {
-                        "aborted": True,
-                        "reason": f"realtime_call_ended:{reason}",
-                        "tool_name": pending.name,
-                    },
-                    ensure_ascii=False,
-                )
-                msg = make_tool_result_message(
-                    call_id,
-                    payload,
-                    call_id=self._call_id,
-                    tool_name=pending.name,
-                    ok=False,
-                    fidelity="synthetic_abort",
-                )
-                out.append(
-                    self._record_write_back(
-                        SessionWriteBackEvent(
-                            session_id=self._session_id,
-                            call_id=self._call_id,
-                            record_kind="aborted_tool_result",
-                            messages=(msg,),
-                            fidelity="synthetic_abort",
-                            operation="append",
-                            causal_index=self._next_causal_index(),
-                            tool_call_id=call_id,
-                        )
-                    )
-                )
         return out
 
-
-# Suppress unused import warning for asyncio (kept for future async helpers / type refs).
-_ = asyncio
 
 __all__ = [
     "UnknownToolCallError",
     "DuplicateToolResultError",
+    "ToolResultDeliveryAmbiguousError",
     "PendingToolCall",
     "RealtimeCallSummary",
     "RealtimeSessionBridge",

@@ -3,28 +3,24 @@
 Protocol honesty & conservative capability defaults
 ---------------------------------------------------
 DashScope Qwen-Omni Realtime (e.g. ``qwen-omni-turbo-realtime``,
-``qwen3-omni-flash-realtime``, ``qwen3.5-omni-realtime``) uses an OpenAI-Realtime
-dialect over ``wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=...`` (or
-regional / workspace-specific endpoints supplied via ``base_url``), adding
-``input_image_buffer.append`` for video/image frames.
+``qwen3-omni-flash-realtime``, ``qwen3.5-omni-realtime``,
+``qwen3.8-omni-flash-realtime``) uses an OpenAI-Realtime dialect over
+``wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=...`` (or regional /
+workspace-specific endpoints supplied via ``base_url``), with specific protocol
+constraints documented by Alibaba Cloud Model Studio:
 
-Because support for arbitrary historical ``conversation.item.create`` (past
-assistant/function_call items) and ``conversation.item.truncate`` varies across
-Qwen-Omni model snapshots and lacks uniform cross-version guarantees in public
-documentation, this adapter sets conservative defaults:
-- ``preferred_history_injection = "instructions_context"`` (summary + recent
-  structured turns formatted into ``session.update.instructions``, with explicit
-  ``flattened_to_instructions`` fidelity warning in :class:`HistoryReplayReport`).
-- ``supports_conversation_item_create = False`` (for historical replay),
-  ``supports_assistant_text_item_create = False``,
-  ``supports_function_call_item_create = False``, and
-  ``supports_item_truncate = False`` by default.
-- Live ``ToolResultInput`` (``function_call_output``) is supported via
-  ``supports_function_call_output_item_create = True``.
-
-Callers targeting a specific Qwen-Omni model snapshot verified in live testing
-to support item-level history replay or audio truncation may opt in explicitly
-via ``capabilities_override``.
+- ``modalities`` must be ``["text"]`` or ``["text", "audio"]`` (never ``["audio"]``
+  alone); requesting audio automatically normalizes to ``["text", "audio"]``.
+- Flat schema uses ``output_audio_format: "pcm24"`` (24 kHz PCM16LE); nested
+  schema uses ``audio.input.format`` / ``audio.output.format`` objects.
+- Tool schema varies across DashScope snapshots/layers (nested
+  ``{"type": "function", "function": {...}}`` vs flat); configurable via
+  ``tool_schema="nested"`` (default) or ``"flat"``.
+- ``input_image_buffer.append`` accepts JPEG images (base64 <= 256 KB) and
+  requires audio frames to precede visual frames unless explicitly disabled.
+- Historical ``conversation.item.create`` (past assistant/function_call items)
+  and ``conversation.item.truncate`` are disabled by default until verified on
+  the target model snapshot (defaults to ``instructions_context`` injection).
 
 Credentials are supplied explicitly by the caller; this module NEVER reads
 environment variables or secret files.
@@ -32,8 +28,8 @@ environment variables or secret files.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Mapping
-from typing import Any, Dict, Literal, Optional, cast
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any, Dict, List, Literal, Optional, cast
 
 from typing_extensions import override
 
@@ -45,13 +41,17 @@ from flops_agent.providers._realtime_wire import (
 )
 from flops_agent.realtime.client import (
     RealtimeClient,
+    RealtimeError,
     RealtimeSession,
+    RealtimeSessionStateError,
     RealtimeTransportFactory,
+    RealtimeUnsupportedOperationError,
     RealtimeWebSocket,
     WebSocketsTransportFactory,
 )
 from flops_agent.realtime.config import (
     AudioFormat,
+    OutputModality,
     RealtimeCapabilities,
     RealtimeErrorPolicy,
     RealtimeSessionConfig,
@@ -81,8 +81,32 @@ from flops_agent.realtime.history import (
 )
 
 QwenSessionSchemaMode = Literal["flat", "nested"]
+QwenToolSchemaMode = Literal["nested", "flat"]
 
 DEFAULT_QWEN_OMNI_REALTIME_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+DEFAULT_QWEN_TRANSCRIPTION_MODEL = "gummy-realtime-v1"
+QWEN_MAX_IMAGE_BASE64_BYTES = 256 * 1024
+
+
+def _normalize_qwen_modalities(modalities: Sequence[OutputModality]) -> List[str]:
+    """DashScope Qwen-Omni only accepts ``["text"]`` or ``["text", "audio"]`` (never ``["audio"]`` alone)."""
+    if not modalities or "audio" in modalities:
+        return ["text", "audio"]
+    return ["text"]
+
+
+def _normalize_qwen_output_audio_format(fmt: AudioFormat) -> Tuple_AudioFormat_Wire:
+    """Resolve Qwen flat output audio format string and normalized AudioFormat.
+
+    Framework default ``AudioFormat("pcm16", 24000, 1)`` maps to DashScope's
+    ``"pcm24"`` (24 kHz PCM) in flat schema so default configs stay protocol-valid.
+    """
+    if fmt.encoding in ("pcm16", "pcm24") and fmt.sample_rate == 24000:
+        return "pcm24", AudioFormat("pcm24", 24000, fmt.channels)
+    return fmt.openai_beta_format(), fmt
+
+
+Tuple_AudioFormat_Wire = tuple[str, AudioFormat]
 
 
 def qwen_omni_realtime_capabilities(
@@ -97,6 +121,7 @@ def qwen_omni_realtime_capabilities(
         supports_audio_input=True,
         supports_audio_output=True,
         supports_image_input=True,
+        supports_history_image_item_create=False,
         supports_text_input=True,
         supports_tool_calling=True,
         supports_conversation_item_create=enable_conversation_item_history,
@@ -113,7 +138,8 @@ def qwen_omni_realtime_capabilities(
             "conversation_items" if enable_conversation_item_history else "instructions_context"
         ),
         notes=(
-            "DashScope Qwen-Omni Realtime dialect; supports input_image_buffer.append.",
+            "DashScope Qwen-Omni Realtime dialect; modalities normalize audio to ['text', 'audio'].",
+            "input_image_buffer.append accepts JPEG <= 256KB base64 after audio frames begin.",
             "Historical assistant/function_call conversation.item.create and conversation.item.truncate "
             "are disabled by default unless explicitly opted in after model-specific verification.",
             "Assistant raw audio cannot be replayed from text transcripts.",
@@ -139,10 +165,12 @@ def encode_qwen_session_update(
     cfg: RealtimeSessionConfig,
     *,
     session_schema: QwenSessionSchemaMode = "flat",
+    tool_schema: QwenToolSchemaMode = "nested",
+    default_transcription_model: Optional[str] = DEFAULT_QWEN_TRANSCRIPTION_MODEL,
     event_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a DashScope Qwen-Omni Realtime ``session.update`` wire frame."""
-    modalities = list(cfg.output_modalities) if cfg.output_modalities else ["text", "audio"]
+    modalities = _normalize_qwen_modalities(cfg.output_modalities)
     session: Dict[str, Any] = {"modalities": modalities}
     if cfg.instructions:
         session["instructions"] = cfg.instructions
@@ -171,19 +199,28 @@ def encode_qwen_session_update(
         if cfg.voice:
             session["voice"] = cfg.voice
         session["input_audio_format"] = cfg.input_audio_format.openai_beta_format()
-        session["output_audio_format"] = cfg.output_audio_format.openai_beta_format()
+        out_wire, _ = _normalize_qwen_output_audio_format(cfg.output_audio_format)
+        session["output_audio_format"] = out_wire
 
-    if cfg.transcription.enabled and cfg.transcription.model:
-        tr: Dict[str, Any] = {"model": cfg.transcription.model}
-        if cfg.transcription.language:
-            tr["language"] = cfg.transcription.language
-        session["input_audio_transcription"] = tr
+    if not cfg.transcription.enabled:
+        session["input_audio_transcription"] = None
+    else:
+        tr_model = cfg.transcription.model or default_transcription_model
+        if tr_model:
+            tr: Dict[str, Any] = {"model": tr_model}
+            if cfg.transcription.language:
+                tr["language"] = cfg.transcription.language
+            session["input_audio_transcription"] = tr
 
     session["turn_detection"] = _encode_qwen_turn_detection(cfg)
 
-    if cfg.tools:
-        session["tools"] = [t.to_realtime_schema() for t in cfg.tools]
-        session["tool_choice"] = cfg.tool_choice
+    if cfg.tools is not None:
+        if tool_schema == "nested":
+            session["tools"] = [t.to_nested_schema() for t in cfg.tools]
+        else:
+            session["tools"] = [t.to_realtime_schema() for t in cfg.tools]
+        if cfg.tools:
+            session["tool_choice"] = cfg.tool_choice
     if cfg.temperature is not None:
         session["temperature"] = cfg.temperature
     if cfg.max_output_tokens is not None:
@@ -207,10 +244,14 @@ def encode_qwen_history_item(
     wire_item: Dict[str, Any]
     if isinstance(item, RealtimeHistoryMessage):
         content_type = "text" if item.role == "assistant" else "input_text"
+        body = item.text
+        if item.images:
+            img_note = f"[{len(item.images)} image(s) omitted in Qwen item replay]"
+            body = f"{body}\n{img_note}".strip()
         wire_item = {
             "type": "message",
             "role": item.role,
-            "content": [{"type": content_type, "text": item.text}],
+            "content": [{"type": content_type, "text": body}],
         }
     elif isinstance(item, RealtimeHistoryToolCall):
         wire_item = {
@@ -242,6 +283,10 @@ class QwenOmniRealtimeSession(RealtimeSession):
         url: str,
         model: str,
         session_schema: QwenSessionSchemaMode,
+        tool_schema: QwenToolSchemaMode,
+        default_transcription_model: Optional[str],
+        require_audio_before_image: bool,
+        max_image_b64_bytes: int,
         headers: Mapping[str, str],
         transport: RealtimeTransportFactory,
         timeout: float,
@@ -256,6 +301,11 @@ class QwenOmniRealtimeSession(RealtimeSession):
         )
         self._url = url
         self._session_schema: QwenSessionSchemaMode = session_schema
+        self._tool_schema: QwenToolSchemaMode = tool_schema
+        self._default_transcription_model = default_transcription_model
+        self._require_audio_before_image = require_audio_before_image
+        self._max_image_b64_bytes = max_image_b64_bytes
+        self._has_sent_audio = False
         self._headers = dict(headers)
         self._transport = transport
         self._timeout = timeout
@@ -267,6 +317,20 @@ class QwenOmniRealtimeSession(RealtimeSession):
             error_policy=error_policy,
             output_audio_format=AudioFormat("pcm24", 24000, 1),
         )
+
+    @override
+    def _transport_close_code(self, exc: Optional[BaseException] = None) -> Optional[int]:
+        code = super()._transport_close_code(exc)
+        if code is not None:
+            return code
+        return self._ws.close_code if self._ws is not None else None
+
+    @override
+    def _transport_close_reason(self, exc: Optional[BaseException] = None) -> str:
+        reason = super()._transport_close_reason(exc)
+        if reason:
+            return reason
+        return self._ws.close_reason if self._ws is not None else ""
 
     @override
     async def _open(self) -> None:
@@ -283,11 +347,14 @@ class QwenOmniRealtimeSession(RealtimeSession):
     @override
     async def _send_event(self, event: RealtimeInputEvent) -> None:
         if isinstance(event, SessionUpdateInput):
-            self._decoder.set_output_audio_format(event.config.output_audio_format)
+            _, norm_fmt = _normalize_qwen_output_audio_format(event.config.output_audio_format)
+            self._decoder.set_output_audio_format(norm_fmt)
             await self._send_json(
                 encode_qwen_session_update(
                     event.config,
                     session_schema=self._session_schema,
+                    tool_schema=self._tool_schema,
+                    default_transcription_model=self._default_transcription_model,
                     event_id=event.event_id,
                 )
             )
@@ -301,6 +368,7 @@ class QwenOmniRealtimeSession(RealtimeSession):
             if event.event_id:
                 frame["event_id"] = event.event_id
             await self._send_json(frame)
+            self._has_sent_audio = True
             return
 
         if isinstance(event, InputAudioCommit):
@@ -318,9 +386,24 @@ class QwenOmniRealtimeSession(RealtimeSession):
             return
 
         if isinstance(event, InputImageAppend):
+            if event.mime_type.lower() not in ("image/jpeg", "image/jpg"):
+                raise RealtimeUnsupportedOperationError(
+                    f"DashScope Qwen-Omni input_image_buffer.append requires JPEG images, got {event.mime_type!r}"
+                )
+            if self._require_audio_before_image and not self._has_sent_audio:
+                raise RealtimeSessionStateError(
+                    "DashScope Qwen-Omni requires sending audio via input_audio_buffer.append "
+                    "before sending image frames (set require_audio_before_image=False to bypass)."
+                )
+            encoded_img = b64_encode(event.image)
+            if self._max_image_b64_bytes > 0 and len(encoded_img) > self._max_image_b64_bytes:
+                raise RealtimeError(
+                    f"Qwen-Omni image base64 payload ({len(encoded_img)} bytes) exceeds "
+                    f"limit ({self._max_image_b64_bytes} bytes)."
+                )
             frame = {
                 "type": "input_image_buffer.append",
-                "image": b64_encode(event.image),
+                "image": encoded_img,
             }
             if event.event_id:
                 frame["event_id"] = event.event_id
@@ -374,7 +457,7 @@ class QwenOmniRealtimeSession(RealtimeSession):
             if event.instructions is not None:
                 resp["instructions"] = event.instructions
             if event.modalities is not None:
-                resp["modalities"] = list(event.modalities)
+                resp["modalities"] = _normalize_qwen_modalities(event.modalities)
             if event.metadata is not None:
                 resp["metadata"] = dict(event.metadata)
             frame = {"type": "response.create"}
@@ -447,28 +530,7 @@ class QwenOmniRealtimeSession(RealtimeSession):
 
 
 class QwenOmniRealtimeClient(RealtimeClient):
-    """Realtime client adapter for Alibaba Cloud DashScope Qwen-Omni Realtime.
-
-    Args:
-        model: DashScope realtime model (e.g. ``"qwen3-omni-flash-realtime"`` or
-            ``"qwen-omni-turbo-realtime"``).
-        api_key: Optional DashScope Bearer token. Omit if authenticating via custom
-            ``headers`` or proxy.
-        base_url: WebSocket endpoint URL. Defaults to Beijing endpoint
-            ``wss://dashscope.aliyuncs.com/api-ws/v1/realtime``; pass international
-            or workspace-specific regional URL as needed.
-        session_schema: ``"flat"`` (default, ``input_audio_format``/``output_audio_format``)
-            or ``"nested"`` (``audio.input.format``/``audio.output.format``).
-        enable_conversation_item_history: Opt-in flag to allow historical
-            ``conversation.item.create`` replay when targeting a verified model snapshot.
-        enable_item_truncate: Opt-in flag to allow ``conversation.item.truncate``
-            when targeting a verified model snapshot.
-        headers: Optional static headers merged onto every connection.
-        transport: Injectable :class:`RealtimeTransportFactory`.
-        timeout: Connection handshake timeout in seconds.
-        error_policy: Optional custom :class:`RealtimeErrorPolicy`.
-        capabilities_override: Optional full override for declared capabilities.
-    """
+    """Realtime client adapter for Alibaba Cloud DashScope Qwen-Omni Realtime."""
 
     def __init__(
         self,
@@ -477,6 +539,10 @@ class QwenOmniRealtimeClient(RealtimeClient):
         api_key: Optional[str] = None,
         base_url: str = DEFAULT_QWEN_OMNI_REALTIME_URL,
         session_schema: QwenSessionSchemaMode = "flat",
+        tool_schema: QwenToolSchemaMode = "nested",
+        default_transcription_model: Optional[str] = DEFAULT_QWEN_TRANSCRIPTION_MODEL,
+        require_audio_before_image: bool = True,
+        max_image_b64_bytes: int = QWEN_MAX_IMAGE_BASE64_BYTES,
         enable_conversation_item_history: bool = False,
         enable_item_truncate: bool = False,
         headers: Optional[Mapping[str, str]] = None,
@@ -498,6 +564,10 @@ class QwenOmniRealtimeClient(RealtimeClient):
         self._api_key = api_key
         self._base_url = base_url
         self._session_schema: QwenSessionSchemaMode = session_schema
+        self._tool_schema: QwenToolSchemaMode = tool_schema
+        self._default_transcription_model = default_transcription_model
+        self._require_audio_before_image = require_audio_before_image
+        self._max_image_b64_bytes = max_image_b64_bytes
         self._headers = dict(headers) if headers else {}
         self._transport: RealtimeTransportFactory = transport or WebSocketsTransportFactory()
         self._timeout = timeout
@@ -505,6 +575,10 @@ class QwenOmniRealtimeClient(RealtimeClient):
     @property
     def session_schema(self) -> QwenSessionSchemaMode:
         return self._session_schema
+
+    @property
+    def tool_schema(self) -> QwenToolSchemaMode:
+        return self._tool_schema
 
     @property
     def url(self) -> str:
@@ -525,6 +599,10 @@ class QwenOmniRealtimeClient(RealtimeClient):
             url=self.url,
             model=self.model,
             session_schema=self._session_schema,
+            tool_schema=self._tool_schema,
+            default_transcription_model=self._default_transcription_model,
+            require_audio_before_image=self._require_audio_before_image,
+            max_image_b64_bytes=self._max_image_b64_bytes,
             headers=merged,
             transport=self._transport,
             timeout=self._timeout,
@@ -535,7 +613,10 @@ class QwenOmniRealtimeClient(RealtimeClient):
 
 __all__ = [
     "QwenSessionSchemaMode",
+    "QwenToolSchemaMode",
     "DEFAULT_QWEN_OMNI_REALTIME_URL",
+    "DEFAULT_QWEN_TRANSCRIPTION_MODEL",
+    "QWEN_MAX_IMAGE_BASE64_BYTES",
     "qwen_omni_realtime_capabilities",
     "encode_qwen_session_update",
     "encode_qwen_history_item",

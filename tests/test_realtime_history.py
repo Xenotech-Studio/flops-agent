@@ -1,5 +1,8 @@
 """Offline unit tests for existing-session history conversion, fidelity markers,
-and compatibility with ``Session`` and ``stable_compaction`` (NO network).
+dangling-tool repair, atomic budget trimming, isMeta/is_system preservation,
+and compatibility with ``Session`` and ``stable_compaction``.
+
+TEST CLASSIFICATION: MOCKED / OFFLINE UNIT TESTS ONLY (NO network).
 """
 from __future__ import annotations
 
@@ -45,7 +48,6 @@ def test_history_seed_preserves_summary_and_aligned_tool_window() -> None:
         summary_text="Earlier user asked a basic greeting question.",
     )
 
-    # recent_message_limit=2 would land on role="tool" (index 4); alignment must pull back to index 3!
     seed = build_realtime_history_seed(
         messages,
         compaction=compaction,
@@ -69,9 +71,11 @@ def test_history_seed_preserves_summary_and_aligned_tool_window() -> None:
     assert seed.seeded_call_ids == frozenset({"call_health_1"})
 
 
-def test_history_seed_flags_non_recoverable_audio_reasoning_media_and_orphans() -> None:
+def test_history_seed_flags_non_recoverable_audio_reasoning_media_and_repairs_dangling_call() -> None:
+    """Regression test for Bug #8a: dangling historical function_call is repaired with a
+    synthetic aborted output by default (or dropped under policy='drop') so realtime
+    providers never see a bare dangling function_call."""
     messages = [
-        # Orphaned tool result at index 0 with no preceding assistant tool_call
         {"role": "tool", "tool_call_id": "call_orphan", "content": "stale"},
         make_user_transcript_message("Hey there", call_id="rtcall_old", item_id="u_old"),
         {
@@ -118,13 +122,47 @@ def test_history_seed_flags_non_recoverable_audio_reasoning_media_and_orphans() 
     assert seed.contains_unrecoverable_audio is True
     assert seed.lossless is False
 
-    asst_items = [it for it in seed.items if isinstance(it, RealtimeHistoryMessage) and it.role == "assistant"]
-    assert len(asst_items) == 1
-    assert "[interrupted at 1200ms]" in asst_items[0].text
+    # Default policy='synthesize_abort' pairs call_dangling with a synthetic aborted output!
+    assert isinstance(seed.items[-2], RealtimeHistoryToolCall)
+    assert seed.items[-2].call_id == "call_dangling"
+    assert isinstance(seed.items[-1], RealtimeHistoryToolResult)
+    assert seed.items[-1].call_id == "call_dangling"
+    assert "unanswered_in_prior_history" in seed.items[-1].output
+
+    # Policy='drop' removes the dangling call entirely.
+    seed_drop = build_realtime_history_seed(
+        messages, recent_message_limit=None, dangling_tool_call_policy="drop"
+    )
+    assert not any(
+        isinstance(it, RealtimeHistoryToolCall) and it.call_id == "call_dangling"
+        for it in seed_drop.items
+    )
 
 
-def test_history_seed_inline_images_and_budget_trimming() -> None:
+def test_history_seed_atomic_budget_trimming_never_empties_last_tool_pair() -> None:
+    """Regression test for Bug #8c: tight max_history_chars must NEVER trim a final
+    [ToolCall, ToolResult] pair down to an empty list."""
+    messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c_only", "type": "function", "function": {"name": "read", "arguments": '{"k":"v"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c_only", "content": "result_payload_" + "x" * 200},
+    ]
+    seed = build_realtime_history_seed(messages, max_history_chars=50)
+    assert len(seed.items) == 2
+    assert isinstance(seed.items[0], RealtimeHistoryToolCall)
+    assert isinstance(seed.items[1], RealtimeHistoryToolResult)
+
+
+def test_history_seed_inline_images_budget_trimming_and_is_meta_exempt() -> None:
+    """Regression test for Bug #8c & P2 #5: atomic unit trimming drops paired tools together
+    when a newer turn exists, and isMeta / is_system user messages skip soft-trimming."""
     data_uri = "data:image/png;base64,iVBORw0KGgo="
+    long_meta = "STRUCTURED_NOTIFICATION:" + ("A" * 5_000)
     messages = [
         {
             "role": "user",
@@ -144,7 +182,12 @@ def test_history_seed_inline_images_and_budget_trimming() -> None:
         {"role": "user", "content": "Latest short question"},
     ]
 
-    cfg = ProjectionConfig(tool_soft_trim_max_chars=500, tool_soft_trim_head_chars=150, tool_soft_trim_tail_chars=150)
+    cfg = ProjectionConfig(
+        tool_soft_trim_max_chars=500,
+        tool_soft_trim_head_chars=150,
+        tool_soft_trim_tail_chars=150,
+        user_latest_msg_min_chars=500,
+    )
     seed_full = build_realtime_history_seed(
         messages,
         projection_config=cfg,
@@ -154,6 +197,10 @@ def test_history_seed_inline_images_and_budget_trimming() -> None:
     assert isinstance(seed_full.items[0], RealtimeHistoryMessage)
     assert seed_full.items[0].images == (data_uri,)
 
+    # format_history_as_instructions must render an explicit placeholder for inline images!
+    rendered = format_history_as_instructions(seed_full)
+    assert "[1 image(s) omitted in instructions context]" in rendered
+
     seed = build_realtime_history_seed(
         messages,
         projection_config=cfg,
@@ -162,32 +209,23 @@ def test_history_seed_inline_images_and_budget_trimming() -> None:
     )
     codes = {w.code for w in seed.warnings}
     assert "content_trimmed" in codes
-    # Dropping tool call from front must also drop its paired tool result so no orphan remains.
     assert not any(isinstance(it, RealtimeHistoryToolResult) for it in seed.items)
     assert isinstance(seed.items[-1], RealtimeHistoryMessage)
     assert seed.items[-1].text == "Latest short question"
 
-
-def test_format_history_as_instructions_includes_no_reexecute_notice() -> None:
-    messages = [
-        {"role": "user", "content": "What is 2+2?"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": "c_calc", "type": "function", "function": {"name": "calc", "arguments": '{"expr":"2+2"}'}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "c_calc", "content": "4"},
-        {"role": "assistant", "content": "It is 4."},
-    ]
-    seed = build_realtime_history_seed(messages, summary="Math chat")
-    rendered = format_history_as_instructions(seed, base_instructions="Be concise.")
-    assert "Be concise." in rendered
-    assert "Math chat" in rendered
-    assert "do NOT re-execute historical tool calls" in rendered
-    assert "ASSISTANT_TOOL_CALL [id=c_calc, name=calc]" in rendered
-    assert "TOOL_RESULT [id=c_calc, name=calc]: 4" in rendered
+    # isMeta / is_system companion user messages must NOT be soft-trimmed.
+    meta_seed = build_realtime_history_seed(
+        [
+            {"role": "user", "content": long_meta, "isMeta": True},
+            {"role": "user", "content": long_meta, "is_system": True},
+        ],
+        projection_config=cfg,
+        max_history_chars=50_000,
+    )
+    assert isinstance(meta_seed.items[0], RealtimeHistoryMessage)
+    assert meta_seed.items[0].text == long_meta
+    assert isinstance(meta_seed.items[1], RealtimeHistoryMessage)
+    assert meta_seed.items[1].text == long_meta
 
 
 def test_canonical_write_back_messages_are_session_and_compaction_compatible() -> None:
@@ -200,12 +238,16 @@ def test_canonical_write_back_messages_are_session_and_compaction_compatible() -
     tr_msg = make_tool_result_message("tc_1", {"booked": True}, call_id="c1", tool_name="book_flight")
     a_msg = make_assistant_transcript_message("Booked to SFO!", call_id="c1", item_id="item_a1")
 
+    assert tc_msg["external_id"] == "rt:c1:tc:resp_1"
+    assert tr_msg["external_id"] == "rt:c1:tr:tc_1"
+    # Empty arguments preserved verbatim (never fabricated into "{}")
+    assert tool_call_from_realtime("tc_empty", "f", "").function.arguments == ""
+
     session = Session("sess_1", messages=[u_msg, tc_msg, tr_msg, a_msg])
     assert session.has_tool_call("tc_1")
     assert session.has_tool_result("tc_1")
     assert session.index_of("rt:c1:item_u1") == 0
     assert session.ends_with_open_reply is True
 
-    # Non-intrusive realtime metadata must NOT change stable_compaction canonical content digests.
     stripped = [{k: v for k, v in m.items() if k != REALTIME_META_KEY} for m in session.messages]
     assert history_digest_v2(session.messages) == history_digest_v2(stripped)

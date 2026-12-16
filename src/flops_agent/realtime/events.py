@@ -40,9 +40,11 @@ SessionWriteBackRecordKind = Literal[
     "user_audio_placeholder",
     "user_transcript",
     "user_transcript_failed",
+    "user_image_placeholder",
     "assistant_transcript",
     "assistant_text",
     "interrupted_assistant_transcript",
+    "tool_exchange",
     "assistant_tool_calls",
     "tool_result",
     "aborted_tool_result",
@@ -478,6 +480,7 @@ class SessionWriteBackEvent:
     messages: Tuple[Dict[str, Any], ...]
     fidelity: WriteBackFidelity
     operation: SessionWriteBackOperation = "append"
+    idempotency_key: str = ""
     causal_index: int = 0
     item_id: Optional[str] = None
     previous_item_id: Optional[str] = None

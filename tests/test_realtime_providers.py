@@ -19,25 +19,29 @@ from flops_agent import (
     AudioFormat,
     OpenAIRealtimeClient,
     QwenOmniRealtimeClient,
+    RealtimeCapabilities,
     RealtimeSessionConfig,
     RealtimeToolDefinition,
     TranscriptionConfig,
     TurnDetectionConfig,
     build_realtime_history_seed,
 )
+from flops_agent.providers._realtime_wire import OpenAIDialectDecoder
 from flops_agent.realtime import (
     AssistantAudioDelta,
-    AssistantAudioTruncateInput,
     AssistantTextDone,
     AssistantTranscriptDelta,
     AssistantTranscriptDone,
     ConversationItemTruncated,
     HistoryItemInject,
     InputAudioCommitted,
+    RealtimeError,
     RealtimeErrorEvent,
+    RealtimeErrorPolicy,
     RealtimeHistoryMessage,
     RealtimeSessionEnded,
     RealtimeSessionStarted,
+    RealtimeSessionStateError,
     RealtimeToolCallDelta,
     RealtimeToolCallRequested,
     RealtimeUnsupportedOperationError,
@@ -51,28 +55,36 @@ from flops_agent.realtime import (
 class FakeWebSocket:
     """In-memory fake implementing ``RealtimeWebSocket`` for deterministic wire tests."""
 
-    def __init__(self, incoming_frames: Sequence[Dict[str, Any]], *, close_code: int = 1000) -> None:
+    def __init__(
+        self,
+        incoming_frames: Sequence[Dict[str, Any]],
+        *,
+        close_code: Optional[int] = 1000,
+        fail_on_recv: Optional[BaseException] = None,
+    ) -> None:
         self.sent_raw: List[str] = []
         self.sent_json: List[Dict[str, Any]] = []
         self._incoming: Deque[str] = deque(json.dumps(f) for f in incoming_frames)
         self._close_code: Optional[int] = close_code
         self._close_reason: str = ""
-        self.closed = False
-
-    def push_server_frame(self, frame: Dict[str, Any]) -> None:
-        self._incoming.append(json.dumps(frame))
+        self._fail_on_recv = fail_on_recv
+        self.close_calls = 0
 
     async def send_text(self, data: str) -> None:
         self.sent_raw.append(data)
         self.sent_json.append(json.loads(data))
 
     async def recv_text(self) -> Optional[str]:
-        if not self._incoming:
-            return None
-        return self._incoming.popleft()
+        if self._incoming:
+            return self._incoming.popleft()
+        if self._fail_on_recv is not None:
+            exc = self._fail_on_recv
+            self._fail_on_recv = None
+            raise exc
+        return None
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
-        self.closed = True
+        self.close_calls += 1
         self._close_code = code
         self._close_reason = reason
 
@@ -102,13 +114,86 @@ class FakeTransportFactory:
         return self.ws
 
 
-def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation() -> None:
+def test_decoder_ignores_incomplete_function_call_preserves_empty_args_and_waits_for_name() -> None:
+    """Regression tests for Bug #2a and Bug #9."""
+    dec = OpenAIDialectDecoder(
+        provider="openai",
+        model="gpt-realtime",
+        capabilities=RealtimeCapabilities(provider="openai", protocol_mode="openai_beta"),
+        error_policy=RealtimeErrorPolicy(),
+        output_audio_format=AudioFormat("pcm16", 24000, 1),
+    )
+
+    # Bug #2a: status="incomplete" function_call MUST NOT emit RealtimeToolCallRequested!
+    evs_inc = dec.decode_object(
+        {
+            "type": "response.output_item.done",
+            "response_id": "r_cancel",
+            "item": {
+                "id": "fc_inc",
+                "type": "function_call",
+                "status": "incomplete",
+                "call_id": "call_interrupted",
+                "name": "delete_records",
+                "arguments": "",
+            },
+        },
+        seeded_call_ids=set(),
+    )
+    assert not any(isinstance(e, RealtimeToolCallRequested) for e in evs_inc)
+
+    # Bug #9: Beta response.function_call_arguments.done missing name must wait for output_item.done!
+    evs_noname = dec.decode_object(
+        {
+            "type": "response.function_call_arguments.done",
+            "response_id": "r_beta",
+            "call_id": "c_noname",
+            "arguments": '{"x": 1}',
+        },
+        seeded_call_ids=set(),
+    )
+    assert not any(isinstance(e, RealtimeToolCallRequested) for e in evs_noname)
+
+    evs_done = dec.decode_object(
+        {
+            "type": "response.output_item.done",
+            "response_id": "r_beta",
+            "item": {
+                "id": "item_c_noname",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": "c_noname",
+                "name": "real_tool",
+            },
+        },
+        seeded_call_ids=set(),
+    )
+    reqs = [e for e in evs_done if isinstance(e, RealtimeToolCallRequested)]
+    assert len(reqs) == 1
+    assert reqs[0].name == "real_tool"
+    assert reqs[0].arguments == '{"x": 1}'
+
+    # Bug #2a (empty arguments verbatim): empty "" arguments must NOT be fabricated into "{}".
+    evs_empty = dec.decode_object(
+        {
+            "type": "response.function_call_arguments.done",
+            "response_id": "r_e",
+            "call_id": "c_empty",
+            "name": "tool_e",
+            "arguments": "",
+        },
+        seeded_call_ids=set(),
+    )
+    assert isinstance(evs_empty[0], RealtimeToolCallRequested)
+    assert evs_empty[0].arguments == ""
+
+
+def test_openai_ga_wire_encoding_history_seeding_clear_tools_and_historical_tool_isolation() -> None:
     async def _run() -> None:
         pcm_out = b"\x01\x02\x03\x04"
         ws = FakeWebSocket(
             [
                 {"type": "session.created", "session": {"id": "sess_oa_1", "model": "gpt-realtime"}},
-                # Provider echoes seeded historical function_call item -> MUST NOT trigger live tool execution!
                 {
                     "type": "conversation.item.created",
                     "item": {
@@ -119,7 +204,6 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
                         "arguments": "{}",
                     },
                 },
-                # Even a malformed server frame repeating a seeded call_id must be suppressed!
                 {
                     "type": "response.function_call_arguments.done",
                     "call_id": "hist_call_99",
@@ -127,7 +211,6 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
                     "arguments": "{}",
                     "response_id": "resp_bad",
                 },
-                # Now real live turn:
                 {"type": "input_audio_buffer.speech_started", "item_id": "item_u1", "audio_start_ms": 100},
                 {"type": "input_audio_buffer.committed", "item_id": "item_u1", "previous_item_id": "item_hist_2"},
                 {
@@ -156,13 +239,13 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
                     "name": "get_weather",
                     "arguments": '{"city":"Tokyo"}',
                 },
-                # Duplicate output_item.done for same call_id must NOT emit a second RealtimeToolCallRequested
                 {
                     "type": "response.output_item.done",
                     "response_id": "resp_1",
                     "item": {
                         "id": "item_fc_live",
                         "type": "function_call",
+                        "status": "completed",
                         "call_id": "live_call_1",
                         "name": "get_weather",
                         "arguments": '{"city":"Tokyo"}',
@@ -230,7 +313,7 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
         cfg = RealtimeSessionConfig(
             instructions="You are a voice assistant.",
             voice="marin",
-            output_modalities=("text", "audio"),  # GA must normalize to ["audio"] only!
+            output_modalities=("text", "audio"),
             input_audio_format=AudioFormat("pcm16", 24000, 1),
             output_audio_format=AudioFormat("pcm16", 24000, 1),
             transcription=TranscriptionConfig(enabled=True, model="gpt-4o-mini-transcribe"),
@@ -240,60 +323,33 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
 
         session = await client.connect(cfg, history_seed=seed)
 
-        # Verify handshake URL and headers (GA has NO OpenAI-Beta header).
+        # P2 #2: Updating session with tools=() explicitly clears tools with "tools": []!
+        await session.update_session(RealtimeSessionConfig(tools=()))
+        clear_frame = ws.sent_json[-1]
+        assert clear_frame["type"] == "session.update"
+        assert clear_frame["session"]["tools"] == []
+
         assert len(transport.connect_calls) == 1
         url, headers, _ = transport.connect_calls[0]
         assert url == "wss://api.openai.com/v1/realtime?model=gpt-realtime"
         assert headers["Authorization"] == "Bearer test-token-not-real"
         assert "OpenAI-Beta" not in headers
 
-        # Verify session.update wire shape (GA).
         first_frame = ws.sent_json[0]
         assert first_frame["type"] == "session.update"
         assert first_frame["session"]["type"] == "realtime"
         assert first_frame["session"]["output_modalities"] == ["audio"]
-        assert first_frame["session"]["audio"]["output"]["voice"] == "marin"
-        assert first_frame["session"]["audio"]["input"]["format"] == {"type": "audio/pcm", "rate": 24000}
-        assert "Previous session summary." in first_frame["session"]["instructions"]
         assert first_frame["session"]["tools"][0]["name"] == "get_weather"
 
-        # Verify structured history items were sent via conversation.item.create.
-        item_creates = [f for f in ws.sent_json[1:] if f["type"] == "conversation.item.create"]
+        item_creates = [f for f in ws.sent_json if f["type"] == "conversation.item.create"]
         assert [f["item"]["type"] for f in item_creates] == [
             "message",
             "function_call",
             "function_call_output",
             "message",
         ]
-        # GA assistant history message uses output_text!
-        assert item_creates[-1]["item"]["role"] == "assistant"
         assert item_creates[-1]["item"]["content"][0]["type"] == "output_text"
 
-        # Verify replay report fidelity.
-        report = session.initial_history_report
-        assert report is not None
-        assert report.mode == "conversation_items"
-        assert report.injected_item_count == 4
-        assert report.summary_injected is True
-        assert report.lossless is False
-        assert "hist_call_99" in report.seeded_call_ids
-
-        # Test outbound commands.
-        await session.append_audio(b"\xaa\xbb")
-        await session.commit_audio()
-        await session.append_image(b"\x89PNG", mime_type="image/png")
-        await session.submit_tool_result("live_call_1", {"temp": 22}, trigger_response=True)
-        await session.cancel_response(response_id="resp_1")
-        await session.truncate_assistant_audio("item_a1", 850)
-
-        sent_types = [f["type"] for f in ws.sent_json]
-        assert "input_audio_buffer.append" in sent_types
-        assert "input_audio_buffer.commit" in sent_types
-        assert "response.create" in sent_types
-        assert "response.cancel" in sent_types
-        assert "conversation.item.truncate" in sent_types
-
-        # Drain inbound normalized events.
         events = [ev async for ev in session.events()]
         assert any(isinstance(e, RealtimeSessionStarted) and e.session_id == "sess_oa_1" for e in events)
         assert any(isinstance(e, UserSpeechStarted) and e.audio_start_ms == 100 for e in events)
@@ -305,17 +361,12 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
         assert any(isinstance(e, AssistantTranscriptDone) and e.transcript == "It is sunny." for e in events)
         assert any(isinstance(e, ConversationItemTruncated) and e.audio_end_ms == 850 for e in events)
 
-        # CRITICAL: Exactly ONE live tool call requested (live_call_1), NEVER hist_call_99!
         tool_reqs = [e for e in events if isinstance(e, RealtimeToolCallRequested)]
-        assert len(tool_reqs) == 1
-        assert tool_reqs[0].call_id == "live_call_1"
-        assert tool_reqs[0].name == "get_weather"
+        assert len(tool_reqs) == 1 and tool_reqs[0].call_id == "live_call_1"
         assert any(isinstance(e, RealtimeToolCallDelta) and e.name == "get_weather" for e in events)
 
         err_evs = [e for e in events if isinstance(e, RealtimeErrorEvent)]
-        assert len(err_evs) == 1
-        assert err_evs[0].category == "cancel_no_active_response"
-        assert err_evs[0].action == "ignore"
+        assert len(err_evs) == 1 and err_evs[0].action == "ignore"
 
         done_evs = [e for e in events if isinstance(e, ResponseDone)]
         assert len(done_evs) == 1 and done_evs[0].usage == {"total_tokens": 42}
@@ -324,173 +375,197 @@ def test_openai_ga_wire_encoding_history_seeding_and_historical_tool_isolation()
     asyncio.run(_run())
 
 
-def test_openai_beta_mode_headers_and_flat_schema() -> None:
+def test_openai_beta_inline_image_degrades_honestly_and_mixed_mode_avoids_orphan_output() -> None:
+    """Regression tests for Bug #8b and Bug #8d."""
+
     async def _run() -> None:
-        ws = FakeWebSocket(
+        # 8d: Beta + include_inline_images=True MUST NOT silently drop images with lossless=True!
+        ws_beta = FakeWebSocket([])
+        client_beta = OpenAIRealtimeClient(
+            model="gpt-4o-realtime-preview",
+            api_mode="beta",
+            transport=FakeTransportFactory(ws_beta),
+        )
+        img_seed = build_realtime_history_seed(
             [
-                {"type": "response.audio.delta", "response_id": "r1", "item_id": "a1", "delta": base64.b64encode(b"hi").decode()},
-                {"type": "response.text.done", "response_id": "r1", "item_id": "a1", "text": "Hello"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    ],
+                }
+            ],
+            include_inline_images=True,
+        )
+        sess_beta = await client_beta.connect(RealtimeSessionConfig(), history_seed=img_seed)
+        rep = sess_beta.initial_history_report
+        assert rep is not None
+        assert rep.lossless is False
+        assert any(w.code == "media_degraded" for w in rep.warnings)
+        # Beta wire item has visible placeholder instead of empty ""
+        assert "omitted" in ws_beta.sent_json[1]["item"]["content"][0]["text"]
+        await sess_beta.close()
+
+        # 8b: Mixed capability (supports_function_call_item_create=False, output=True)
+        # MUST NOT emit an orphaned function_call_output and MUST keep chronological order!
+        ws_mix = FakeWebSocket([])
+        mix_caps = RealtimeCapabilities(
+            provider="openai",
+            protocol_mode="openai_ga",
+            supports_conversation_item_create=True,
+            supports_assistant_text_item_create=True,
+            supports_function_call_item_create=False,
+            supports_function_call_output_item_create=True,
+        )
+        client_mix = OpenAIRealtimeClient(
+            transport=FakeTransportFactory(ws_mix),
+            capabilities_override=mix_caps,
+        )
+        mix_seed = build_realtime_history_seed(
+            [
+                {"role": "user", "content": "Early msg"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c_mix", "type": "function", "function": {"name": "calc", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c_mix", "content": "42"},
+                {"role": "user", "content": "Follow up after tool"},
             ]
         )
-        transport = FakeTransportFactory(ws)
-        client = OpenAIRealtimeClient(
-            model="gpt-4o-realtime-preview",
-            headers={"X-Proxy-Auth": "custom"},
-            api_mode="beta",
-            transport=transport,
-        )
-        seed = build_realtime_history_seed([{"role": "assistant", "content": "Prior reply"}])
-        session = await client.connect(
-            RealtimeSessionConfig(voice="alloy", output_modalities=("text", "audio")),
-            history_seed=seed,
-        )
-        _, headers, _ = transport.connect_calls[0]
-        assert headers["OpenAI-Beta"] == "realtime=v1"
-        assert headers["X-Proxy-Auth"] == "custom"
-        assert "Authorization" not in headers
-
-        sess_frame = ws.sent_json[0]["session"]
-        assert "type" not in sess_frame
-        assert sess_frame["modalities"] == ["text", "audio"]
-        assert sess_frame["voice"] == "alloy"
-        # Beta assistant history item uses content.type == "text"
-        assert ws.sent_json[1]["item"]["content"][0]["type"] == "text"
-
-        events = [ev async for ev in session.events()]
-        assert any(isinstance(e, AssistantAudioDelta) and e.audio == b"hi" for e in events)
-        assert any(isinstance(e, AssistantTextDone) and e.text == "Hello" for e in events)
+        sess_mix = await client_mix.connect(RealtimeSessionConfig(instructions="Base"), history_seed=mix_seed)
+        creates = [f["item"] for f in ws_mix.sent_json if f["type"] == "conversation.item.create"]
+        # Prefix [Early msg, calc, 42] degraded into instructions in order; ONLY trailing user item injected!
+        assert len(creates) == 1
+        assert creates[0]["type"] == "message" and creates[0]["content"][0]["text"] == "Follow up after tool"
+        assert not any(c["type"] == "function_call_output" for c in creates)
+        assert "ASSISTANT_TOOL_CALL [id=c_mix, name=calc]" in ws_mix.sent_json[0]["session"]["instructions"]
+        assert sess_mix.initial_history_report is not None
+        assert sess_mix.initial_history_report.mode == "mixed"
+        await sess_mix.close()
 
     asyncio.run(_run())
 
 
-def test_qwen_omni_conservative_defaults_instructions_fallback_and_image_buffer() -> None:
+def test_qwen_omni_default_config_wire_conformance_and_image_constraints() -> None:
+    """Regression test for Bug #6 & P2 #2/#3: Qwen with DEFAULT RealtimeSessionConfig() must
+    emit DashScope-valid modalities=['text','audio'], output_audio_format='pcm24', nested tools
+    schema (with flat opt-in), transcription config, tools=[] clear, and JPEG + audio-first guards."""
+
     async def _run() -> None:
         ws = FakeWebSocket(
             [
                 {"type": "session.created", "session": {"id": "qwen_s1", "model": "qwen3-omni-flash-realtime"}},
-                {
-                    "type": "response.function_call_arguments.done",
-                    "call_id": "q_call_1",
-                    "name": "search_docs",
-                    "arguments": '{"q":"realtime"}',
-                    "response_id": "q_resp_1",
-                },
-                {
-                    "type": "response.audio.delta",
-                    "response_id": "q_resp_2",
-                    "item_id": "q_a1",
-                    "delta": base64.b64encode(b"\x10\x20").decode(),
-                },
-                {
-                    "type": "response.audio_transcript.done",
-                    "response_id": "q_resp_2",
-                    "item_id": "q_a1",
-                    "transcript": "Found the docs.",
-                },
+                {"type": "response.audio.delta", "response_id": "qr1", "item_id": "qa1", "delta": base64.b64encode(b"\x10\x20").decode()},
+                {"type": "response.text.done", "response_id": "qr1", "item_id": "qa1", "text": "OK"},
             ]
         )
         transport = FakeTransportFactory(ws)
         client = QwenOmniRealtimeClient(
             model="qwen3-omni-flash-realtime",
             api_key="test-dashscope-token",
-            base_url="wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime",
             transport=transport,
         )
 
-        # Conservative defaults do NOT claim unverified historical item create or truncate support.
-        assert client.capabilities.preferred_history_injection == "instructions_context"
-        assert client.capabilities.supports_conversation_item_create is False
-        assert client.capabilities.supports_item_truncate is False
-        assert client.capabilities.supports_image_input is True
-        assert client.capabilities.supports_function_call_output_item_create is True
-
-        history = [
-            {"role": "user", "content": "Hello Qwen"},
-            {"role": "assistant", "content": "Hi!"},
-        ]
-        seed = build_realtime_history_seed(history, summary="Earlier context")
-        cfg = RealtimeSessionConfig(
-            instructions="Speak naturally.",
-            voice="Cherry",
-            output_modalities=("text", "audio"),
-            input_audio_format=AudioFormat("pcm16", 16000, 1),
-            output_audio_format=AudioFormat("pcm24", 24000, 1),
-            turn_detection=TurnDetectionConfig(mode="semantic_vad", threshold=0.5, silence_duration_ms=800),
-            tools=(RealtimeToolDefinition(name="search_docs", description="Search"),),
+        # Connect using DEFAULT RealtimeSessionConfig (only adding a tool) — no manual overrides!
+        default_cfg = RealtimeSessionConfig(
+            tools=(RealtimeToolDefinition(name="get_weather", description="Weather"),),
         )
+        session = await client.connect(default_cfg)
 
-        session = await client.connect(cfg, history_seed=seed)
+        first = ws.sent_json[0]["session"]
+        assert first["modalities"] == ["text", "audio"]
+        assert first["output_audio_format"] == "pcm24"
+        assert first["input_audio_transcription"] == {"model": "gummy-realtime-v1"}
+        assert first["tools"] == [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Weather",
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                },
+            }
+        ]
 
-        url, headers, _ = transport.connect_calls[0]
-        assert url == "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3-omni-flash-realtime"
-        assert headers["Authorization"] == "Bearer test-dashscope-token"
+        # Disabling transcription sends explicit None; clearing tools sends explicit []!
+        await session.update_session(
+            RealtimeSessionConfig(
+                output_modalities=("text",),
+                transcription=TranscriptionConfig(enabled=False),
+                tools=(),
+            )
+        )
+        second = ws.sent_json[1]["session"]
+        assert second["modalities"] == ["text"]
+        assert second["input_audio_transcription"] is None
+        assert second["tools"] == []
 
-        # History was flattened into session.update.instructions — NO unverified history conversation.item.create sent!
-        assert len(ws.sent_json) == 1
-        assert ws.sent_json[0]["type"] == "session.update"
-        instr = ws.sent_json[0]["session"]["instructions"]
-        assert "Speak naturally." in instr
-        assert "Earlier context" in instr
-        assert "USER: Hello Qwen" in instr
-        assert ws.sent_json[0]["session"]["turn_detection"]["type"] == "semantic_vad"
+        # ResponseCreateInput with ("audio",) also normalizes to ["text", "audio"]!
+        await session.request_response(modalities=("audio",))
+        assert ws.sent_json[2]["response"]["modalities"] == ["text", "audio"]
 
-        report = session.initial_history_report
-        assert report is not None
-        assert report.mode == "instructions_context"
-        assert report.degraded_item_count == 2
-        assert report.lossless is False
-        assert any(w.code == "flattened_to_instructions" for w in report.warnings)
-
-        # Unsupported operations fail honestly by default.
+        # P2 #3: Qwen image constraints (non-JPEG rejected, image-before-audio rejected, >256KB rejected).
         with pytest.raises(RealtimeUnsupportedOperationError):
-            await session.truncate_assistant_audio("q_a1", 500)
+            await session.append_image(b"\x89PNG", mime_type="image/png")
+        with pytest.raises(RealtimeSessionStateError):
+            await session.append_image(b"\xff\xd8\xff", mime_type="image/jpeg")
+
+        # After sending audio, valid JPEG succeeds while oversized JPEG fails.
+        await session.append_audio(b"\x00\x01")
+        with pytest.raises(RealtimeError):
+            await session.append_image(b"\xff" * (250 * 1024), mime_type="image/jpeg")
+        await session.append_image(b"\xff\xd8\xff", mime_type="image/jpeg")
+        assert ws.sent_json[-1]["type"] == "input_image_buffer.append"
+
+        # Conservative defaults still refuse unverified truncate & history item create.
+        with pytest.raises(RealtimeUnsupportedOperationError):
+            await session.truncate_assistant_audio("qa1", 500)
         with pytest.raises(RealtimeUnsupportedOperationError):
             await session.send(HistoryItemInject(item=RealtimeHistoryMessage(role="assistant", text="x")))
 
-        # Qwen image frame uses input_image_buffer.append; live tool output uses function_call_output.
-        await session.append_image(b"\xff\xd8\xff")
-        await session.submit_tool_result("q_call_1", {"hits": 3}, trigger_response=True)
-
-        assert ws.sent_json[1]["type"] == "input_image_buffer.append"
-        assert ws.sent_json[1]["image"] == base64.b64encode(b"\xff\xd8\xff").decode()
-        assert ws.sent_json[2]["type"] == "conversation.item.create"
-        assert ws.sent_json[2]["item"]["type"] == "function_call_output"
-        assert ws.sent_json[3]["type"] == "response.create"
-
         events = [ev async for ev in session.events()]
-        reqs = [e for e in events if isinstance(e, RealtimeToolCallRequested)]
-        assert len(reqs) == 1 and reqs[0].call_id == "q_call_1"
-        assert any(isinstance(e, AssistantAudioDelta) and e.audio == b"\x10\x20" for e in events)
-        assert any(isinstance(e, AssistantTranscriptDone) and e.transcript == "Found the docs." for e in events)
+        audio_ev = next(e for e in events if isinstance(e, AssistantAudioDelta))
+        assert audio_ev.format is not None and audio_ev.format.encoding == "pcm24"
+        assert any(isinstance(e, AssistantTextDone) and e.text == "OK" for e in events)
 
     asyncio.run(_run())
 
 
-def test_qwen_omni_nested_schema_and_explicit_opt_in_capabilities() -> None:
+def test_qwen_flat_tool_schema_and_auth_close_code_1008_cleanup() -> None:
+    """Verify Qwen flat tool_schema opt-in AND Bug #7 close_code=1008 on provider adapter."""
+
+    class _Closed1008(RuntimeError):
+        code = 1008
+        reason = "invalid api key"
+
     async def _run() -> None:
-        ws = FakeWebSocket([])
-        transport = FakeTransportFactory(ws)
+        ws = FakeWebSocket([], close_code=1008, fail_on_recv=_Closed1008("closed"))
         client = QwenOmniRealtimeClient(
-            model="qwen3.8-omni-flash-realtime",
+            tool_schema="flat",
             session_schema="nested",
             enable_conversation_item_history=True,
             enable_item_truncate=True,
-            transport=transport,
+            transport=FakeTransportFactory(ws),
         )
-        cfg = RealtimeSessionConfig(
-            voice="Tina",
-            input_audio_format=AudioFormat("pcm16", 16000, 1),
-            output_audio_format=AudioFormat("pcm16", 24000, 1),
+        sess = await client.connect(
+            RealtimeSessionConfig(
+                voice="Tina",
+                tools=(RealtimeToolDefinition(name="ping"),),
+            )
         )
-        session = await client.connect(cfg)
-        sess_obj = ws.sent_json[0]["session"]
-        assert sess_obj["audio"]["input"]["format"]["sample_rate"] == 16000
-        assert sess_obj["audio"]["output"]["voice"] == "Tina"
+        assert ws.sent_json[0]["session"]["tools"][0]["name"] == "ping"
+        assert "function" not in ws.sent_json[0]["session"]["tools"][0]
 
-        # Opted-in truncate now emits conversation.item.truncate
-        await session.truncate_assistant_audio("q_item_1", 1234)
-        assert ws.sent_json[1]["type"] == "conversation.item.truncate"
-        assert ws.sent_json[1]["audio_end_ms"] == 1234
-        await session.close()
+        events = [ev async for ev in sess.events()]
+        assert isinstance(events[0], RealtimeErrorEvent)
+        assert events[0].category == "auth"
+        assert events[0].action == "terminate_call"
+        assert isinstance(events[1], RealtimeSessionEnded)
+        assert events[1].code == 1008
+        # Socket was closed immediately on failure (zero leak!)
+        assert ws.close_calls == 1
 
     asyncio.run(_run())

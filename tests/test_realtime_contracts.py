@@ -1,11 +1,13 @@
 """Offline unit tests for realtime client/session base abstractions, error policies,
-and public contract exports (NO network, NO live provider API calls).
+close-code classification, socket cleanup, and public contract exports.
+
+TEST CLASSIFICATION: MOCKED / OFFLINE UNIT TESTS ONLY (NO network, NO live API).
 """
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, List, Optional
+from typing import List, Optional
 
 import pytest
 from typing_extensions import override
@@ -23,6 +25,7 @@ from flops_agent import (
     RealtimeSessionConfig,
     RealtimeSessionEnded,
     RealtimeToolDefinition,
+    ToolResultDeliveryAmbiguousError,
     tool_definitions_from_schemas,
 )
 from flops_agent.realtime import (
@@ -42,12 +45,20 @@ from flops_agent.seams.realtime_client import (
 )
 
 
+class _CloseCodeExc(RuntimeError):
+    def __init__(self, msg: str, code: int, reason: str = "") -> None:
+        super().__init__(msg)
+        self.code = code
+        self.reason = reason
+
+
 class _DummyRealtimeSession(RealtimeSession):
     def __init__(
         self,
         *,
         scripted_events: Optional[List[RealtimeOutputEvent]] = None,
         fail_on_recv: Optional[BaseException] = None,
+        fail_on_send: Optional[BaseException] = None,
         capabilities: Optional[RealtimeCapabilities] = None,
     ) -> None:
         super().__init__(
@@ -63,7 +74,9 @@ class _DummyRealtimeSession(RealtimeSession):
         self.sent: List[RealtimeInputEvent] = []
         self._scripted = list(scripted_events or [])
         self._fail_on_recv = fail_on_recv
+        self._fail_on_send = fail_on_send
         self.closed_calls = 0
+        self.last_close_reason: Optional[RealtimeCloseReason] = None
 
     @override
     async def _open(self) -> None:
@@ -71,6 +84,8 @@ class _DummyRealtimeSession(RealtimeSession):
 
     @override
     async def _send_event(self, event: RealtimeInputEvent) -> None:
+        if self._fail_on_send is not None:
+            raise self._fail_on_send
         self.sent.append(event)
 
     @override
@@ -83,6 +98,7 @@ class _DummyRealtimeSession(RealtimeSession):
     @override
     async def _close(self, *, reason: RealtimeCloseReason, code: int, detail: str) -> None:
         self.closed_calls += 1
+        self.last_close_reason = reason
 
 
 class _DummyRealtimeClient(RealtimeClient):
@@ -108,6 +124,8 @@ def test_realtime_public_exports_and_seam_identity() -> None:
     assert issubclass(QwenOmniRealtimeClient, RealtimeClient)
     assert hasattr(fa, "realtime")
     assert hasattr(fa, "RealtimeSessionBridge")
+    assert hasattr(fa, "ToolResultDeliveryAmbiguousError")
+    assert ToolResultDeliveryAmbiguousError is fa.ToolResultDeliveryAmbiguousError
 
 
 def test_tool_definitions_from_schemas_normalizes_all_shapes() -> None:
@@ -148,6 +166,7 @@ def test_tool_definitions_from_schemas_normalizes_all_shapes() -> None:
             "required": ["city"],
         },
     }
+    assert by_name["get_weather"].to_nested_schema()["function"]["name"] == "get_weather"
     assert "order_id" in by_name["lookup_order"].parameters["properties"]
 
 
@@ -203,7 +222,6 @@ def test_session_lifecycle_capability_checks_and_errors() -> None:
         assert opened.state == "open"
         assert len(sess.sent) == 1
 
-        # Unsupported truncate raises explicitly rather than silently dropping.
         with pytest.raises(RealtimeUnsupportedOperationError):
             await opened.send(AssistantAudioTruncateInput(item_id="item_1", audio_end_ms=500))
 
@@ -215,31 +233,55 @@ def test_session_lifecycle_capability_checks_and_errors() -> None:
         assert isinstance(events[0], RealtimeSessionEnded)
         assert events[0].clean is True
         assert opened.state == "closed"
+        assert sess.closed_calls == 1
 
-        # Sending after close raises RealtimeSessionClosedError.
         with pytest.raises(RealtimeSessionClosedError):
             await opened.append_audio(b"\x00\x01")
 
-        # Re-opening a closed session is forbidden.
         with pytest.raises(RealtimeSessionStateError):
             await opened.open()
 
     asyncio.run(_run())
 
 
-def test_session_transport_failure_emits_error_then_unclean_end() -> None:
+def test_session_transport_close_code_1008_classified_as_auth_and_closes_socket() -> None:
+    """Regression test for Bug #7: close_code=1008/4001/4003 must classify as auth/terminate_call
+    and MUST close the underlying transport without leaking."""
+
     async def _run() -> None:
-        sess = _DummyRealtimeSession(fail_on_recv=ConnectionResetError("socket reset"))
+        sess = _DummyRealtimeSession(
+            fail_on_recv=_CloseCodeExc("policy violation", code=1008, reason="bad token")
+        )
         await sess.open()
         events = [ev async for ev in sess.events()]
         assert len(events) == 2
         assert isinstance(events[0], RealtimeErrorEvent)
-        assert events[0].category == "transport_error"
-        assert events[0].action == "retry_or_reconnect"
+        assert events[0].category == "auth"
+        assert events[0].action == "terminate_call"
+        assert events[0].recoverable is False
         assert isinstance(events[1], RealtimeSessionEnded)
         assert events[1].reason == "error"
+        assert events[1].code == 1008
         assert events[1].clean is False
         assert sess.state == "failed"
+        assert sess.closed_calls == 1
+        # Subsequent close() is idempotent and does not leak or double-close.
+        await sess.close()
+        assert sess.closed_calls == 1
+
+    asyncio.run(_run())
+
+
+def test_connect_cancelled_closes_with_cancelled_reason() -> None:
+    """Regression test for P2 #6: CancelledError during connect() closes with reason='cancelled'."""
+
+    async def _run() -> None:
+        sess = _DummyRealtimeSession(fail_on_send=asyncio.CancelledError())
+        client = _DummyRealtimeClient(sess)
+        with pytest.raises(asyncio.CancelledError):
+            await client.connect(RealtimeSessionConfig(instructions="hi"))
+        assert sess.last_close_reason == "cancelled"
+        assert sess.closed_calls == 1
 
     asyncio.run(_run())
 

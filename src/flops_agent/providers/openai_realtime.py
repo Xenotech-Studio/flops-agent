@@ -78,6 +78,7 @@ def openai_realtime_capabilities(api_mode: OpenAIRealtimeAPIMode = "ga") -> Real
             supports_audio_input=True,
             supports_audio_output=True,
             supports_image_input=False,
+            supports_history_image_item_create=False,
             supports_text_input=True,
             supports_tool_calling=True,
             supports_conversation_item_create=True,
@@ -94,6 +95,7 @@ def openai_realtime_capabilities(api_mode: OpenAIRealtimeAPIMode = "ga") -> Real
             notes=(
                 "Uses OpenAI-Beta: realtime=v1 wire schema.",
                 "Assistant raw audio cannot be injected via conversation.item.create.",
+                "Inline input_image history blocks are not supported in Beta mode.",
             ),
         )
     return RealtimeCapabilities(
@@ -102,6 +104,7 @@ def openai_realtime_capabilities(api_mode: OpenAIRealtimeAPIMode = "ga") -> Real
         supports_audio_input=True,
         supports_audio_output=True,
         supports_image_input=True,
+        supports_history_image_item_create=True,
         supports_text_input=True,
         supports_tool_calling=True,
         supports_conversation_item_create=True,
@@ -118,6 +121,7 @@ def openai_realtime_capabilities(api_mode: OpenAIRealtimeAPIMode = "ga") -> Real
         notes=(
             "Uses OpenAI Realtime GA wire schema (session.type='realtime').",
             "GA output_modalities accepts ['audio'] (audio + transcript) or ['text'], not both simultaneously.",
+            "GA RealtimeSessionCreateRequestParam does not accept top-level temperature.",
             "Assistant raw audio cannot be injected via conversation.item.create.",
         ),
     )
@@ -185,9 +189,10 @@ def encode_openai_session_update(
             audio_output["voice"] = cfg.voice
         session["audio"] = {"input": audio_input, "output": audio_output}
 
-        if cfg.tools:
+        if cfg.tools is not None:
             session["tools"] = [t.to_realtime_schema() for t in cfg.tools]
-            session["tool_choice"] = cfg.tool_choice
+            if cfg.tools:
+                session["tool_choice"] = cfg.tool_choice
         if cfg.max_output_tokens is not None:
             session["max_output_tokens"] = cfg.max_output_tokens
     else:
@@ -208,9 +213,10 @@ def encode_openai_session_update(
         else:
             session["input_audio_transcription"] = None
         session["turn_detection"] = _encode_turn_detection(cfg)
-        if cfg.tools:
+        if cfg.tools is not None:
             session["tools"] = [t.to_realtime_schema() for t in cfg.tools]
-            session["tool_choice"] = cfg.tool_choice
+            if cfg.tools:
+                session["tool_choice"] = cfg.tool_choice
         if cfg.temperature is not None:
             session["temperature"] = cfg.temperature
         if cfg.max_output_tokens is not None:
@@ -241,15 +247,24 @@ def encode_openai_history_item(
             if item.text:
                 parts.append({"type": text_type, "text": item.text})
         else:
-            if item.text:
-                parts.append({"type": "input_text", "text": item.text})
+            body_text = item.text
+            if item.role == "user" and item.images and api_mode != "ga":
+                img_note = f"[{len(item.images)} image(s) omitted in OpenAI Beta replay]"
+                body_text = f"{body_text}\n{img_note}".strip()
+            if body_text:
+                parts.append({"type": "input_text", "text": body_text})
             if item.role == "user" and api_mode == "ga":
                 for img_uri in item.images:
                     parts.append({"type": "input_image", "image_url": img_uri, "detail": "auto"})
+        fallback_type = (
+            "output_text"
+            if (item.role == "assistant" and api_mode == "ga")
+            else ("text" if item.role == "assistant" else "input_text")
+        )
         wire_item = {
             "type": "message",
             "role": item.role,
-            "content": parts or [{"type": "output_text" if (item.role == "assistant" and api_mode == "ga") else ("text" if item.role == "assistant" else "input_text"), "text": ""}],
+            "content": parts or [{"type": fallback_type, "text": ""}],
         }
     elif isinstance(item, RealtimeHistoryToolCall):
         wire_item = {
@@ -307,6 +322,20 @@ class OpenAIRealtimeSession(RealtimeSession):
             error_policy=error_policy,
             output_audio_format=AudioFormat("pcm16", 24000, 1),
         )
+
+    @override
+    def _transport_close_code(self, exc: Optional[BaseException] = None) -> Optional[int]:
+        code = super()._transport_close_code(exc)
+        if code is not None:
+            return code
+        return self._ws.close_code if self._ws is not None else None
+
+    @override
+    def _transport_close_reason(self, exc: Optional[BaseException] = None) -> str:
+        reason = super()._transport_close_reason(exc)
+        if reason:
+            return reason
+        return self._ws.close_reason if self._ws is not None else ""
 
     @override
     async def _open(self) -> None:
@@ -500,21 +529,7 @@ class OpenAIRealtimeSession(RealtimeSession):
 
 
 class OpenAIRealtimeClient(RealtimeClient):
-    """Realtime client adapter for OpenAI Realtime API (GA and Beta).
-
-    Args:
-        model: Realtime model name (e.g. ``"gpt-realtime"`` or ``"gpt-4o-realtime-preview"``).
-        api_key: Optional Bearer token (API key or ephemeral client secret).
-            Omit when authenticating via custom proxy ``headers``.
-        base_url: WebSocket endpoint URL; defaults to ``wss://api.openai.com/v1/realtime``.
-        api_mode: ``"ga"`` (default) or ``"beta"`` (sends ``OpenAI-Beta: realtime=v1``).
-        headers: Optional static headers merged onto every connection.
-        transport: Injectable :class:`RealtimeTransportFactory` (defaults to
-            :class:`WebSocketsTransportFactory`).
-        timeout: Connection handshake timeout in seconds.
-        error_policy: Optional custom :class:`RealtimeErrorPolicy`.
-        capabilities_override: Optional override for declared capabilities.
-    """
+    """Realtime client adapter for OpenAI Realtime API (GA and Beta)."""
 
     def __init__(
         self,

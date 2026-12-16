@@ -81,12 +81,20 @@ def b64_decode(data: str) -> bytes:
 class OpenAIDialectDecoder:
     """Stateful decoder for OpenAI-Realtime dialect server JSON frames.
 
-    Tracks ``call_id -> name`` from ``response.output_item.added`` so argument
-    deltas and completions always carry the tool name, deduplicates tool-call
-    requests across ``response.function_call_arguments.done`` and
-    ``response.output_item.done``, and suppresses any ``call_id`` in
-    ``seeded_call_ids`` so historical injected tools are NEVER emitted as live
-    executable tool calls.
+    Safety invariants
+    -----------------
+    1. Tracks ``call_id -> name`` from ``response.output_item.added`` so argument
+       deltas and completions carry the tool name; if ``arguments.done`` arrives
+       without a known ``name`` (e.g. OpenAI Beta when ``output_item.added`` was
+       missed or reordered), holds the arguments until ``response.output_item.done``
+       supplies the real ``name`` instead of emitting an empty-name tool call.
+    2. NEVER emits :class:`RealtimeToolCallRequested` for ``incomplete``,
+       ``cancelled``, ``failed``, or ``in_progress`` ``function_call`` items in
+       ``response.output_item.done``.
+    3. Preserves raw ``arguments`` verbatim (never fabricates ``"{}"`` from an
+       empty string).
+    4. Deduplicates by ``call_id`` and suppresses any ``call_id`` present in
+       ``seeded_call_ids`` so historical injected tools can NEVER be re-executed.
     """
 
     def __init__(
@@ -105,6 +113,7 @@ class OpenAIDialectDecoder:
         self._output_audio_format = output_audio_format
         self._call_names: Dict[str, str] = {}
         self._call_arg_buffers: Dict[str, List[str]] = {}
+        self._pending_done_args: Dict[str, str] = {}
         self._emitted_call_ids: Set[str] = set()
 
     def set_output_audio_format(self, fmt: AudioFormat) -> None:
@@ -336,10 +345,15 @@ class OpenAIDialectDecoder:
             if not call_id or call_id in seeded_call_ids or call_id in self._emitted_call_ids:
                 return []
             name = as_str(obj.get("name")) or self._call_names.get(call_id) or ""
-            args = as_str(obj.get("arguments"))
-            if args is None:
-                args = "".join(self._call_arg_buffers.get(call_id, [])) or "{}"
+            raw_args = as_str(obj.get("arguments"))
+            args = raw_args if raw_args is not None else "".join(self._call_arg_buffers.get(call_id, []))
+            if not name:
+                # OpenAI Beta's arguments.done omits ``name``; if output_item.added was
+                # absent/reordered, wait for output_item.done instead of emitting name="".
+                self._pending_done_args[call_id] = args
+                return [ProviderRawOutput(event_type=ev_type, payload=raw_mapping)]
             self._emitted_call_ids.add(call_id)
+            self._pending_done_args.pop(call_id, None)
             return [
                 RealtimeToolCallRequested(
                     call_id=call_id,
@@ -354,9 +368,23 @@ class OpenAIDialectDecoder:
             item = as_dict(obj.get("item"))
             if item.get("type") == "function_call":
                 call_id = as_str(item.get("call_id")) or ""
+                item_status = as_str(item.get("status"))
+                # CRITICAL: Never emit an executable tool call for interrupted/incomplete/cancelled items.
+                if item_status is not None and item_status != "completed":
+                    self._pending_done_args.pop(call_id, None)
+                    return [ProviderRawOutput(event_type=ev_type, payload=raw_mapping)]
                 if call_id and call_id not in seeded_call_ids and call_id not in self._emitted_call_ids:
                     name = as_str(item.get("name")) or self._call_names.get(call_id) or ""
-                    args = as_str(item.get("arguments")) or "".join(self._call_arg_buffers.get(call_id, [])) or "{}"
+                    if not name:
+                        return [ProviderRawOutput(event_type=ev_type, payload=raw_mapping)]
+                    raw_args = as_str(item.get("arguments"))
+                    if raw_args is not None:
+                        args = raw_args
+                        self._pending_done_args.pop(call_id, None)
+                    elif call_id in self._pending_done_args:
+                        args = self._pending_done_args.pop(call_id)
+                    else:
+                        args = "".join(self._call_arg_buffers.get(call_id, []))
                     self._emitted_call_ids.add(call_id)
                     return [
                         RealtimeToolCallRequested(

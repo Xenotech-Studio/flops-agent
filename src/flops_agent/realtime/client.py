@@ -128,6 +128,34 @@ class RealtimeTransportFactory(Protocol):
         ...
 
 
+def _extract_exc_close_code(exc: Optional[BaseException]) -> Optional[int]:
+    if exc is None:
+        return None
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    rcvd = getattr(exc, "rcvd", None)
+    if rcvd is not None:
+        rcvd_code = getattr(rcvd, "code", None)
+        if isinstance(rcvd_code, int) and not isinstance(rcvd_code, bool):
+            return rcvd_code
+    return None
+
+
+def _extract_exc_close_reason(exc: Optional[BaseException]) -> str:
+    if exc is None:
+        return ""
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, str) and reason:
+        return reason
+    rcvd = getattr(exc, "rcvd", None)
+    if rcvd is not None:
+        rcvd_reason = getattr(rcvd, "reason", None)
+        if isinstance(rcvd_reason, str) and rcvd_reason:
+            return rcvd_reason
+    return ""
+
+
 class _WebSocketsAdapter:
     """Thin wrapper normalizing ``websockets`` client connections to :class:`RealtimeWebSocket`."""
 
@@ -143,17 +171,13 @@ class _WebSocketsAdapter:
         try:
             frame: Any = await self._conn.recv()
         except Exception as exc:
-            # Normalize ConnectionClosed from websockets across versions.
-            code = getattr(exc, "code", None)
-            rcvd = getattr(exc, "rcvd", None)
-            if code is None and rcvd is not None:
-                code = getattr(rcvd, "code", None)
-            reason = getattr(exc, "reason", None)
-            if reason is None and rcvd is not None:
-                reason = getattr(rcvd, "reason", "")
             if type(exc).__name__.startswith("ConnectionClosed"):
-                self._close_code = int(code) if isinstance(code, int) else self._close_code
-                self._close_reason = str(reason or "")
+                code = _extract_exc_close_code(exc)
+                reason = _extract_exc_close_reason(exc)
+                if code is not None:
+                    self._close_code = code
+                if reason:
+                    self._close_reason = reason
                 if self._close_code in (1000, 1001):
                     return None
                 raise
@@ -234,8 +258,9 @@ class RealtimeSession(ABC):
     Subclasses implement the four protected wire primitives:
     :meth:`_open`, :meth:`_send_event`, :meth:`_iter_raw_events`, and :meth:`_close`.
     This base class enforces the lifecycle state machine, capability checks,
-    historical ``call_id`` isolation, ``CancelledError`` propagation, and
-    provider-aware history seeding.
+    historical ``call_id`` isolation, ``CancelledError`` propagation,
+    guaranteed transport cleanup (including on failure), and provider-aware
+    history seeding.
     """
 
     def __init__(
@@ -254,6 +279,8 @@ class RealtimeSession(ABC):
         self._close_reason: Optional[RealtimeCloseReason] = None
         self._ended_emitted: bool = False
         self._consuming_events: bool = False
+        self._transport_opened: bool = False
+        self._transport_closed: bool = False
         self._seeded_call_ids: set[str] = set()
         self._initial_history_report: Optional[HistoryReplayReport] = None
 
@@ -316,7 +343,25 @@ class RealtimeSession(ABC):
             self._state = "failed"
             self._close_reason = "error"
             raise
+        self._transport_opened = True
+        self._transport_closed = False
         self._state = "open"
+
+    async def _ensure_transport_closed(
+        self,
+        *,
+        reason: RealtimeCloseReason,
+        code: int = 1000,
+        detail: str = "",
+    ) -> None:
+        if not self._transport_opened or self._transport_closed:
+            return
+        self._transport_closed = True
+        try:
+            await self._close(reason=reason, code=code, detail=detail)
+        except Exception:
+            # Transport may already be broken on error paths; never mask original error.
+            pass
 
     async def close(
         self,
@@ -325,17 +370,24 @@ class RealtimeSession(ABC):
         code: int = 1000,
         detail: str = "",
     ) -> None:
-        """Close the realtime session idempotently."""
-        if self._state in ("closed", "failed"):
-            return
+        """Close the realtime session idempotently, ensuring underlying transport cleanup
+        even when the session previously entered ``"failed"`` state.
+        """
         if self._state == "idle":
             self._state = "closed"
             self._close_reason = reason
             return
+        if self._state == "failed":
+            # Ensure leaked transport is still closed idempotently without losing failed state.
+            await self._ensure_transport_closed(reason=reason, code=code, detail=detail)
+            return
+        if self._state == "closed":
+            await self._ensure_transport_closed(reason=reason, code=code, detail=detail)
+            return
         self._state = "closing"
         self._close_reason = reason
         try:
-            await self._close(reason=reason, code=code, detail=detail)
+            await self._ensure_transport_closed(reason=reason, code=code, detail=detail)
         finally:
             self._state = "closed"
 
@@ -345,7 +397,11 @@ class RealtimeSession(ABC):
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        reason: RealtimeCloseReason = "error" if exc_type is not None else "client_close"
+        reason: RealtimeCloseReason = (
+            "cancelled"
+            if exc_type is asyncio.CancelledError
+            else ("error" if exc_type is not None else "client_close")
+        )
         await self.close(reason=reason)
 
     # ── Bidirectional input ──────────────────────────────────────────────────
@@ -450,9 +506,17 @@ class RealtimeSession(ABC):
         text: str,
         *,
         role: Literal["user", "system"] = "user",
+        item_id: Optional[str] = None,
         trigger_response: bool = True,
     ) -> None:
-        await self.send(InputTextMessage(text=text, role=role, trigger_response=trigger_response))
+        await self.send(
+            InputTextMessage(
+                text=text,
+                role=role,
+                item_id=item_id,
+                trigger_response=trigger_response,
+            )
+        )
 
     async def inject_history_item(
         self,
@@ -526,8 +590,10 @@ class RealtimeSession(ABC):
                 return caps.supports_assistant_text_item_create
             return True
         if isinstance(item, RealtimeHistoryToolCall):
-            return caps.supports_function_call_item_create
-        return caps.supports_function_call_output_item_create
+            return caps.supports_function_call_item_create and caps.supports_function_call_output_item_create
+        # A historical function_call_output can ONLY be injected if its paired function_call
+        # can also be injected via conversation.item.create; otherwise server rejects unknown call_id!
+        return caps.supports_function_call_item_create and caps.supports_function_call_output_item_create
 
     async def inject_history_seed(
         self,
@@ -536,7 +602,8 @@ class RealtimeSession(ABC):
         config: Optional[RealtimeSessionConfig] = None,
     ) -> HistoryReplayReport:
         """Apply ``seed`` (and optional ``config``) to this open session according to
-        :attr:`capabilities`, returning a fidelity :class:`HistoryReplayReport`.
+        :attr:`capabilities`, preserving chronological order and tool-call pairing,
+        and returning an explicit fidelity :class:`HistoryReplayReport`.
         """
         self._ensure_open()
         self._seeded_call_ids.update(seed.seeded_call_ids)
@@ -567,6 +634,20 @@ class RealtimeSession(ABC):
         )
 
         if use_instructions_only:
+            dropped_inline_images = sum(
+                len(it.images) for it in seed.items if isinstance(it, RealtimeHistoryMessage)
+            )
+            if dropped_inline_images > 0:
+                warnings.append(
+                    HistoryFidelityWarning(
+                        code="media_degraded",
+                        message=(
+                            f"{dropped_inline_images} inline image(s) could not be injected in "
+                            "instructions_context mode and were replaced with text placeholders."
+                        ),
+                        item_count=dropped_inline_images,
+                    )
+                )
             merged_instructions = format_history_as_instructions(
                 seed,
                 base_instructions=base_cfg.instructions,
@@ -598,14 +679,48 @@ class RealtimeSession(ABC):
             self._initial_history_report = report
             return report
 
-        # Structured conversation-item path: separate supported items from items that must degrade.
-        injectable: List[RealtimeHistoryItem] = []
-        degraded: List[RealtimeHistoryItem] = []
-        for item in seed.items:
-            if self._can_inject_item(item):
-                injectable.append(item)
+        # Chronological split: degrade prefix through the last non-injectable item into
+        # instructions so chronological order is NEVER inverted and no orphaned
+        # function_call_output is ever injected without its preceding function_call!
+        last_non_injectable = -1
+        for idx, item in enumerate(seed.items):
+            if not self._can_inject_item(item):
+                last_non_injectable = idx
+
+        split_idx = last_non_injectable + 1
+        # Also ensure split_idx doesn't land on a RealtimeHistoryToolResult whose call is in the degraded prefix.
+        degraded_call_ids = {
+            it.call_id for it in seed.items[:split_idx] if isinstance(it, RealtimeHistoryToolCall)
+        }
+        while split_idx < len(seed.items):
+            nxt = seed.items[split_idx]
+            if isinstance(nxt, RealtimeHistoryToolResult) and nxt.call_id in degraded_call_ids:
+                split_idx += 1
             else:
-                degraded.append(item)
+                break
+
+        degraded = list(seed.items[:split_idx])
+        injectable = list(seed.items[split_idx:])
+
+        # Check for inline images that cannot be sent structurally.
+        degraded_img_count = sum(
+            len(it.images) for it in degraded if isinstance(it, RealtimeHistoryMessage)
+        )
+        if not caps.supports_history_image_item_create:
+            degraded_img_count += sum(
+                len(it.images) for it in injectable if isinstance(it, RealtimeHistoryMessage)
+            )
+        if degraded_img_count > 0:
+            warnings.append(
+                HistoryFidelityWarning(
+                    code="media_degraded",
+                    message=(
+                        f"{degraded_img_count} inline image(s) cannot be injected structurally by "
+                        f"{self._provider!r} ({caps.protocol_mode}) and were downgraded to text placeholders."
+                    ),
+                    item_count=degraded_img_count,
+                )
+            )
 
         if degraded:
             degraded_seed = RealtimeHistorySeed(
@@ -627,7 +742,8 @@ class RealtimeSession(ABC):
                     code="degraded_to_instructions",
                     message=(
                         f"{len(degraded)} historical item(s) could not be injected via "
-                        "conversation.item.create and were placed into session instructions."
+                        "conversation.item.create and were placed into session instructions "
+                        "preserving chronological order."
                     ),
                     item_count=len(degraded),
                 )
@@ -647,7 +763,13 @@ class RealtimeSession(ABC):
         for item in injectable:
             await self.inject_history_item(item)
 
-        mode: HistoryReplayMode = "mixed" if degraded else "conversation_items"
+        if degraded and injectable:
+            mode: HistoryReplayMode = "mixed"
+        elif degraded:
+            mode = "instructions_context"
+        else:
+            mode = "conversation_items"
+
         audio_lossless = not seed.contains_unrecoverable_audio and not any(
             w.code in ("audio_not_recoverable", "assistant_audio_not_replayable") for w in warnings
         )
@@ -664,13 +786,24 @@ class RealtimeSession(ABC):
         self._initial_history_report = report
         return report
 
+    # ── Transport error metadata hooks ───────────────────────────────────────
+
+    def _transport_close_code(self, exc: Optional[BaseException] = None) -> Optional[int]:
+        """Return WebSocket close code from ``exc`` or underlying transport, if available."""
+        return _extract_exc_close_code(exc)
+
+    def _transport_close_reason(self, exc: Optional[BaseException] = None) -> str:
+        """Return WebSocket close reason from ``exc`` or underlying transport, if available."""
+        return _extract_exc_close_reason(exc)
+
     # ── Bidirectional output stream ──────────────────────────────────────────
 
     async def events(self) -> AsyncIterator[RealtimeOutputEvent]:
         """Iterate normalized output events until the session terminates.
 
         ``asyncio.CancelledError`` propagates unchanged. Guarantees at most one
-        terminal :class:`RealtimeSessionEnded` event.
+        terminal :class:`RealtimeSessionEnded` event and closes the underlying
+        transport on abnormal failure so sockets never leak.
         """
         if self._state == "idle":
             raise RealtimeSessionStateError("Cannot iterate events before session.open()")
@@ -684,6 +817,11 @@ class RealtimeSession(ABC):
                     self._close_reason = event.reason
                     if self._state not in ("closed", "failed"):
                         self._state = "closed" if event.clean else "failed"
+                    await self._ensure_transport_closed(
+                        reason=event.reason,
+                        code=event.code or 1000,
+                        detail=event.detail,
+                    )
                     yield event
                     return
                 yield event
@@ -695,9 +833,16 @@ class RealtimeSession(ABC):
         except Exception as exc:
             self._state = "failed"
             self._close_reason = "error"
-            classification = self._error_policy.classify_transport_error(exc)
+            close_code = self._transport_close_code(exc)
+            close_detail = self._transport_close_reason(exc) or str(exc) or type(exc).__name__
+            classification = self._error_policy.classify_transport_error(exc, close_code=close_code)
+            await self._ensure_transport_closed(
+                reason="error",
+                code=close_code or 1011,
+                detail=close_detail,
+            )
             yield RealtimeErrorEvent(
-                message=str(exc) or type(exc).__name__,
+                message=close_detail,
                 category=classification.category,
                 recoverable=classification.recoverable,
                 action=classification.action,
@@ -707,7 +852,8 @@ class RealtimeSession(ABC):
                 self._ended_emitted = True
                 yield RealtimeSessionEnded(
                     reason="error",
-                    detail=str(exc) or type(exc).__name__,
+                    code=close_code,
+                    detail=close_detail,
                     clean=False,
                 )
             return
@@ -719,6 +865,7 @@ class RealtimeSession(ABC):
             reason = self._close_reason or "server_close"
             if self._state not in ("closed", "failed"):
                 self._state = "closed"
+            await self._ensure_transport_closed(reason=reason, code=1000, detail="")
             yield RealtimeSessionEnded(reason=reason, clean=(reason != "error"))
 
     def __aiter__(self) -> AsyncIterator[RealtimeOutputEvent]:
@@ -803,13 +950,15 @@ class RealtimeClient(ABC):
                 await session.inject_history_seed(history_seed, config=config)
             elif config is not None:
                 await session.update_session(config)
+        except asyncio.CancelledError:
+            await session.close(reason="cancelled")
+            raise
         except BaseException:
             await session.close(reason="error")
             raise
         return session
 
 
-# Keep cast imported for strict typing consumers if needed.
 _ = cast
 
 __all__ = [

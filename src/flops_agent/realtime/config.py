@@ -100,9 +100,9 @@ class TurnDetectionConfig:
 class RealtimeToolDefinition:
     """Provider-neutral function tool declaration for realtime sessions.
 
-    Unlike OpenAI Chat Completions (which nests ``name``/``parameters`` under a
-    ``function`` key), both OpenAI Realtime and Qwen Omni Realtime declare
-    function tools with flat top-level fields.
+    OpenAI Realtime uses flat top-level fields (:meth:`to_realtime_schema`),
+    while several DashScope Qwen-Omni Realtime specifications use Chat-style
+    nested ``{"type": "function", "function": {...}}`` (:meth:`to_nested_schema`).
     """
 
     name: str
@@ -116,6 +116,17 @@ class RealtimeToolDefinition:
             "name": self.name,
             "description": self.description,
             "parameters": dict(self.parameters),
+        }
+
+    def to_nested_schema(self) -> Dict[str, Any]:
+        """Serialize into the nested Chat/DashScope function-tool JSON schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": dict(self.parameters),
+            },
         }
 
 
@@ -171,7 +182,13 @@ def tool_definitions_from_schemas(tools: Sequence[Any]) -> Tuple[RealtimeToolDef
 
 @dataclass(frozen=True)
 class RealtimeSessionConfig:
-    """Provider-neutral configuration applied to a realtime session."""
+    """Provider-neutral configuration applied to a realtime session.
+
+    ``tools`` semantics:
+    - ``None`` (default): omit ``tools`` from ``session.update`` (keep current tools).
+    - ``()`` (empty tuple): explicitly send ``"tools": []`` to clear registered tools.
+    - non-empty tuple: register the given tools and ``tool_choice``.
+    """
 
     instructions: str = ""
     voice: Optional[str] = None
@@ -180,7 +197,7 @@ class RealtimeSessionConfig:
     output_audio_format: AudioFormat = field(default_factory=AudioFormat)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
     turn_detection: Optional[TurnDetectionConfig] = field(default_factory=TurnDetectionConfig)
-    tools: Tuple[RealtimeToolDefinition, ...] = ()
+    tools: Optional[Tuple[RealtimeToolDefinition, ...]] = None
     tool_choice: Any = "auto"
     max_output_tokens: Optional[int | Literal["inf"]] = None
     temperature: Optional[float] = None
@@ -201,6 +218,8 @@ class RealtimeCapabilities:
     supports_audio_input: bool = True
     supports_audio_output: bool = True
     supports_image_input: bool = False
+    #: Whether historical ``conversation.item.create`` messages accept inline ``input_image`` blocks.
+    supports_history_image_item_create: bool = False
     supports_text_input: bool = True
     supports_tool_calling: bool = True
     supports_conversation_item_create: bool = True
