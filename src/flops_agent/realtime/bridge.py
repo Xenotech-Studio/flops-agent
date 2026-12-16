@@ -428,6 +428,8 @@ class RealtimeSessionBridge:
         return report
 
     def _require_open_session(self) -> RealtimeSession:
+        if self._closing_or_ended or self._ended:
+            raise RealtimeSessionClosedError("RealtimeSessionBridge is closing or has already ended")
         if self._session is None or not self._session.is_open:
             raise RealtimeSessionClosedError("RealtimeSessionBridge does not have an open session")
         return self._session
@@ -460,6 +462,8 @@ class RealtimeSessionBridge:
         event onto :meth:`events`.
         """
         await self._require_open_session().append_image(image, mime_type=mime_type, detail=detail)
+        if self._closing_or_ended or self._ended:
+            raise RealtimeSessionClosedError("Realtime call ended while image upload was in flight")
         if record_in_session:
             item_id = f"img_{uuid.uuid4().hex[:10]}"
             causal = self._next_causal_index()
@@ -508,6 +512,8 @@ class RealtimeSessionBridge:
             item_id=resolved_id,
             trigger_response=trigger_response,
         )
+        if self._closing_or_ended or self._ended:
+            raise RealtimeSessionClosedError("Realtime call ended while send_text was in flight")
         if trigger_response:
             self._reset_auto_respond()
         if role == "user":
@@ -701,6 +707,8 @@ class RealtimeSessionBridge:
         """Optional helper bridging a live :class:`RealtimeToolCallRequested` to
         the framework's :class:`ToolExecutor` seam and submitting its outcome.
         """
+        if self._closing_or_ended or self._ended:
+            raise RealtimeSessionClosedError("RealtimeSessionBridge is closing or has already ended")
         call: ToolCall = event.to_tool_call()
         outcome = await executor.execute(call, ctx)
         await self.submit_tool_result(
@@ -793,6 +801,8 @@ class RealtimeSessionBridge:
             except RealtimeUnsupportedOperationError:
                 pass
 
+        if self._closing_or_ended or self._ended:
+            raise RealtimeSessionClosedError("Realtime call ended while interrupt was in flight")
         self._reset_auto_respond()
         self._interruptions += 1
         interrupted_event = ResponseInterrupted(
@@ -861,6 +871,8 @@ class RealtimeSessionBridge:
                     self._yielded_wb_keys.add(wb.idempotency_key)
                     extra.append(wb)
             undelivered = tuple(pre + extra)
+        if self._side_wake is not None:
+            self._side_wake.set()
 
         if self._session is not None:
             await self._session.close(reason=reason, code=code, detail=detail)
@@ -965,6 +977,23 @@ class RealtimeSessionBridge:
                     except StopAsyncIteration:
                         break
 
+                    # Hard closure boundary: once end_call() has initiated shutdown,
+                    # NEVER process or yield residual non-terminal inbound events
+                    # arriving while ws.close() is still completing (prevents post-hangup
+                    # tool execution and undelivered state after final_write_backs).
+                    if self._closing_or_ended:
+                        if isinstance(event, RealtimeSessionEnded):
+                            while True:
+                                side_ev = self._pop_one_side_event()
+                                if side_ev is None:
+                                    break
+                                if self._should_yield_event(side_ev):
+                                    yield side_ev
+                            if self._should_yield_event(event):
+                                yield event
+                            break
+                        continue
+
                     if isinstance(event, RealtimeToolCallRequested):
                         if event.call_id in self._seeded_call_ids or event.call_id in self._seen_live_call_ids:
                             continue
@@ -1020,6 +1049,8 @@ class RealtimeSessionBridge:
 
     async def _handle_output_event(self, event: RealtimeOutputEvent) -> List[RealtimeOutputEvent]:
         emitted: List[RealtimeOutputEvent] = []
+        if self._closing_or_ended:
+            return emitted
 
         if isinstance(event, ProviderRawOutput):
             if event.event_type == "response.output_item.added":

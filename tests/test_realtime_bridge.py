@@ -1624,3 +1624,244 @@ def test_round4_defect3_late_response_done_r1_after_r2_started_does_not_wipe_r2_
         assert [m["content"] for m in stored] == ["Old r1", "Speaking r2"]
 
     asyncio.run(_run())
+
+
+def test_round5_p1_1_end_call_closure_boundary_blocks_residual_frames_during_ws_close() -> None:
+    """Regression test for Round-5 P1 #1: once external end_call() initiates shutdown,
+    residual inbound frames (tool calls, assistant transcripts, user ASR) arriving while
+    ws.close() is still awaiting completion MUST NOT trigger post-close tool execution,
+    create undelivered state, or drop/duplicate write-backs."""
+    from flops_agent.realtime import RealtimeSessionEnded
+
+    class _SlowCloseWS(_ScriptedWS):
+        def __init__(self, frames: Sequence[Dict[str, Any]]) -> None:
+            super().__init__(frames)
+            self.enable_live_queue()
+            self.close_started = asyncio.Event()
+            self.allow_close_finish = asyncio.Event()
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_calls += 1
+            self._close_code = code
+            self._close_reason = reason
+            self.close_started.set()
+            await self.allow_close_finish.wait()
+            self._q.put_nowait(None)
+
+    async def _run() -> None:
+        # Variant A: external concurrent end_call(emit_to_events=False) with residual frames
+        # arriving DURING slow ws.close() handshake.
+        ws_a = _SlowCloseWS([
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "r1", "item_id": "a1", "delta": "Before hangup"},
+        ])
+        db_a = InMemoryDatabase()
+        db_a.create_session("s5a")
+        sess_a = Session("s5a")
+        bridge_a = RealtimeSessionBridge(
+            client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_a)),
+            session_id="s5a",
+            call_id="c5a",
+        )
+        await bridge_a.start()
+
+        delta_seen_a = asyncio.Event()
+        tools_received_a: List[str] = []
+        ended_events_a: List[RealtimeSessionEnded] = []
+        seen_keys_a: List[str] = []
+
+        async def _consume_a() -> None:
+            async for ev in bridge_a.events():
+                if getattr(ev, "kind", "") == "assistant_transcript.delta":
+                    delta_seen_a.set()
+                elif isinstance(ev, RealtimeToolCallRequested):
+                    tools_received_a.append(ev.call_id)
+                elif isinstance(ev, SessionWriteBackEvent):
+                    seen_keys_a.append(ev.idempotency_key)
+                    _apply_write_back(db_a, sess_a, ev)
+                elif isinstance(ev, RealtimeSessionEnded):
+                    ended_events_a.append(ev)
+
+        consumer_a = asyncio.create_task(_consume_a())
+        await asyncio.wait_for(delta_seen_a.wait(), timeout=1.0)
+
+        # Start external end_call() -> pauses inside slow ws.close()!
+        end_task_a = asyncio.create_task(bridge_a.end_call())
+        await asyncio.wait_for(ws_a.close_started.wait(), timeout=1.0)
+
+        # Push residual frames WHILE ws.close() is still pending!
+        ws_a.push_live({
+            "type": "response.function_call_arguments.done",
+            "response_id": "r1",
+            "call_id": "c_residual_a",
+            "name": "charge_card",
+            "arguments": '{"amt":999}',
+        })
+        ws_a.push_live({
+            "type": "response.output_audio_transcript.delta",
+            "response_id": "r2",
+            "item_id": "a_residual",
+            "delta": "Ghost delta",
+        })
+        ws_a.push_live({
+            "type": "response.output_audio_transcript.done",
+            "response_id": "r2",
+            "item_id": "a_residual",
+            "transcript": "Ghost done",
+        })
+        ws_a.push_live({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "u_residual",
+            "transcript": "Ghost user ASR",
+        })
+        # Let consumer pump all residual frames through the closure boundary before close completes
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        ws_a.allow_close_finish.set()
+        summary_a = await end_task_a
+        for wb in summary_a.final_write_backs:
+            seen_keys_a.append(wb.idempotency_key)
+            _apply_write_back(db_a, sess_a, wb)
+        await consumer_a
+
+        assert tools_received_a == []
+        assert len(ended_events_a) == 1 and ended_events_a[0].clean is True
+        assert bridge_a.pending_tool_calls == {}
+        assert bridge_a.drain_undelivered_write_backs() == ()
+        assert summary_a.tool_calls_completed == 0
+        assert summary_a.tool_calls_aborted == 0
+        assert summary_a.tool_calls_uncertain == 0
+        assert len(seen_keys_a) == len(set(seen_keys_a))
+        stored_a = db_a.load_messages("s5a")
+        assert [(m["role"], m["content"]) for m in stored_a] == [("assistant", "Before hangup")]
+        assert stored_a[0]["realtime"]["interrupted"] is True
+
+        # Variant B: external concurrent end_call(emit_to_events=True) with residual frames
+        # arriving during slow ws.close() -> terminal WB delivered BEFORE RealtimeSessionEnded,
+        # residual frames ignored!
+        ws_b = _SlowCloseWS([
+            {"type": "response.created", "response": {"id": "rb"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "rb", "item_id": "ab", "delta": "Pre-close b"},
+        ])
+        db_b = InMemoryDatabase()
+        db_b.create_session("s5b")
+        sess_b = Session("s5b")
+        bridge_b = RealtimeSessionBridge(
+            client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_b)),
+            session_id="s5b",
+            call_id="c5b",
+        )
+        await bridge_b.start()
+
+        delta_seen_b = asyncio.Event()
+        tools_received_b: List[str] = []
+        order_b: List[str] = []
+        seen_keys_b: List[str] = []
+
+        async def _consume_b() -> None:
+            async for ev in bridge_b.events():
+                if getattr(ev, "kind", "") == "assistant_transcript.delta":
+                    delta_seen_b.set()
+                elif isinstance(ev, RealtimeToolCallRequested):
+                    tools_received_b.append(ev.call_id)
+                elif isinstance(ev, SessionWriteBackEvent):
+                    order_b.append(f"wb:{ev.record_kind}")
+                    seen_keys_b.append(ev.idempotency_key)
+                    _apply_write_back(db_b, sess_b, ev)
+                elif isinstance(ev, RealtimeSessionEnded):
+                    order_b.append("ended")
+
+        consumer_b = asyncio.create_task(_consume_b())
+        await asyncio.wait_for(delta_seen_b.wait(), timeout=1.0)
+
+        end_task_b = asyncio.create_task(bridge_b.end_call(emit_to_events=True))
+        await asyncio.wait_for(ws_b.close_started.wait(), timeout=1.0)
+
+        ws_b.push_live({
+            "type": "response.function_call_arguments.done",
+            "response_id": "rb",
+            "call_id": "c_residual_b",
+            "name": "delete_all",
+            "arguments": "{}",
+        })
+        ws_b.push_live({
+            "type": "response.output_audio_transcript.done",
+            "response_id": "rb2",
+            "item_id": "ab_residual",
+            "transcript": "Ghost b",
+        })
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        ws_b.allow_close_finish.set()
+        summary_b = await end_task_b
+        await consumer_b
+
+        assert summary_b.final_write_backs == ()
+        assert tools_received_b == []
+        assert bridge_b.pending_tool_calls == {}
+        assert bridge_b.drain_undelivered_write_backs() == ()
+        assert len(seen_keys_b) == len(set(seen_keys_b))
+        assert order_b == ["wb:interrupted_assistant_transcript", "ended"]
+        assert [m["content"] for m in db_b.load_messages("s5b")] == ["Pre-close b"]
+
+        # Variant C: residual frame ALREADY decoded into bridge.events()'s pending next_task
+        # while consumer was paused at yield, BEFORE external end_call() started -> bridge's own
+        # _closing_or_ended guard STILL drops it without executing tool or mutating state!
+        ws_c = _SlowCloseWS([
+            {"type": "response.created", "response": {"id": "rc"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "rc", "item_id": "ac", "delta": "Turn c"},
+        ])
+        db_c = InMemoryDatabase()
+        db_c.create_session("s5c")
+        sess_c = Session("s5c")
+        bridge_c = RealtimeSessionBridge(
+            client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_c)),
+            session_id="s5c",
+            call_id="c5c",
+        )
+        await bridge_c.start()
+
+        paused_on_delta = asyncio.Event()
+        resume_c = asyncio.Event()
+        tools_received_c: List[str] = []
+
+        async def _consume_c() -> None:
+            async for ev in bridge_c.events():
+                if getattr(ev, "kind", "") == "assistant_transcript.delta":
+                    paused_on_delta.set()
+                    await resume_c.wait()
+                elif isinstance(ev, RealtimeToolCallRequested):
+                    tools_received_c.append(ev.call_id)
+                elif isinstance(ev, SessionWriteBackEvent):
+                    _apply_write_back(db_c, sess_c, ev)
+
+        consumer_c = asyncio.create_task(_consume_c())
+        await asyncio.wait_for(paused_on_delta.wait(), timeout=1.0)
+
+        # Frame sits in WS queue BEFORE end_call() runs while consumer is suspended at yield
+        ws_c.push_live({
+            "type": "response.function_call_arguments.done",
+            "response_id": "rc",
+            "call_id": "c_queued_before_close",
+            "name": "dangerous_tool",
+            "arguments": "{}",
+        })
+        end_task_c = asyncio.create_task(bridge_c.end_call())
+        await asyncio.wait_for(ws_c.close_started.wait(), timeout=1.0)
+        resume_c.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        ws_c.allow_close_finish.set()
+
+        summary_c = await end_task_c
+        for wb in summary_c.final_write_backs:
+            _apply_write_back(db_c, sess_c, wb)
+        await consumer_c
+
+        assert tools_received_c == []
+        assert bridge_c.pending_tool_calls == {}
+        assert [m["content"] for m in db_c.load_messages("s5c")] == ["Turn c"]
+
+    asyncio.run(_run())

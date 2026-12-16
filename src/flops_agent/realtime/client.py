@@ -128,6 +128,30 @@ class RealtimeTransportFactory(Protocol):
         ...
 
 
+def _extract_clean_local_close(exc: Optional[BaseException]) -> Optional[Tuple[int, str]]:
+    """Detect a client-initiated clean WebSocket close (1000/1001) where the
+    peer dropped TCP without echoing a Close frame back.
+
+    In ``websockets >= 13.1``, this raises ``ConnectionClosedError(rcvd=None, sent=Close(1000, ...))``.
+    Real network drops have ``sent=None``, abnormal local closes have
+    ``sent.code not in (1000, 1001)``, and peer-sent errors have ``rcvd is not None`` —
+    none of those match here and are never swallowed.
+    """
+    if exc is None:
+        return None
+    if not (hasattr(exc, "rcvd") and hasattr(exc, "sent")):
+        return None
+    rcvd = getattr(exc, "rcvd", None)
+    sent = getattr(exc, "sent", None)
+    if rcvd is not None or sent is None:
+        return None
+    sent_code = getattr(sent, "code", None)
+    if isinstance(sent_code, int) and not isinstance(sent_code, bool) and sent_code in (1000, 1001):
+        sent_reason = getattr(sent, "reason", None)
+        return (sent_code, sent_reason if isinstance(sent_reason, str) else "")
+    return None
+
+
 def _extract_exc_close_code(exc: Optional[BaseException]) -> Optional[int]:
     if exc is None:
         return None
@@ -167,6 +191,7 @@ class _WebSocketsAdapter:
         self._conn = conn
         self._close_code: Optional[int] = None
         self._close_reason: str = ""
+        self._local_clean_close: bool = False
 
     async def send_text(self, data: str) -> None:
         await self._conn.send(data)
@@ -176,6 +201,14 @@ class _WebSocketsAdapter:
             frame: Any = await self._conn.recv()
         except Exception as exc:
             if type(exc).__name__.startswith("ConnectionClosed"):
+                local_clean = _extract_clean_local_close(exc)
+                if local_clean is not None:
+                    clean_code, clean_reason = local_clean
+                    self._local_clean_close = True
+                    self._close_code = clean_code
+                    if clean_reason:
+                        self._close_reason = clean_reason
+                    return None
                 code = _extract_exc_close_code(exc)
                 reason = _extract_exc_close_reason(exc)
                 if code is not None:
@@ -197,6 +230,8 @@ class _WebSocketsAdapter:
 
     @property
     def close_code(self) -> Optional[int]:
+        if self._local_clean_close and self._close_code is not None:
+            return self._close_code
         raw = getattr(self._conn, "close_code", None)
         if isinstance(raw, int):
             return raw
@@ -204,6 +239,8 @@ class _WebSocketsAdapter:
 
     @property
     def close_reason(self) -> str:
+        if self._local_clean_close and self._close_reason:
+            return self._close_reason
         raw = getattr(self._conn, "close_reason", None)
         if isinstance(raw, str) and raw:
             return raw
@@ -393,7 +430,8 @@ class RealtimeSession(ABC):
         try:
             await self._ensure_transport_closed(reason=reason, code=code, detail=detail)
         finally:
-            self._state = "closed"
+            if self.state != "failed":
+                self._state = "closed"
 
     async def __aenter__(self) -> "RealtimeSession":
         if self._state == "idle":
@@ -839,6 +877,10 @@ class RealtimeSession(ABC):
                     )
                     yield event
                     return
+                # Hard closure boundary: once client initiated close(), ignore any
+                # residual non-terminal wire frames arriving before close completes.
+                if self._state in ("closing", "closed"):
+                    continue
                 yield event
         except asyncio.CancelledError:
             self._close_reason = "cancelled"
@@ -847,6 +889,26 @@ class RealtimeSession(ABC):
             # cleanly close the WebSocket without leaking it.
             raise
         except Exception as exc:
+            local_clean = _extract_clean_local_close(exc)
+            if local_clean is not None and self._state in ("closing", "closed"):
+                clean_code, clean_reason = local_clean
+                reason = self._close_reason or "client_close"
+                await self._ensure_transport_closed(
+                    reason=reason,
+                    code=clean_code,
+                    detail=clean_reason,
+                )
+                if self._state != "closed":
+                    self._state = "closed"
+                if not self._ended_emitted:
+                    self._ended_emitted = True
+                    yield RealtimeSessionEnded(
+                        reason=reason,
+                        code=clean_code,
+                        detail=clean_reason,
+                        clean=True,
+                    )
+                return
             self._state = "failed"
             self._close_reason = "error"
             close_code = self._transport_close_code(exc)

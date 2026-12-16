@@ -379,3 +379,196 @@ def test_round4_real_websockets_connection_closed_adapter_offline() -> None:
         assert conn_abn.close_calls == 1
 
     asyncio.run(_run())
+
+
+def test_round5_p1_2_websockets_client_close_1000_without_peer_ack_vs_real_failures() -> None:
+    """Regression test for Round-5 P1 #2: in websockets >= 13.1, when the client initiates a
+    clean close(1000/1001) and the peer drops TCP without echoing a Close frame, websockets
+    raises ``ConnectionClosedError(rcvd=None, sent=Close(1000, ...))`` and exposes
+    ``conn.close_code == 1006``. That MUST be recognized as a clean hangup (NO false 1006
+    error or retry_or_reconnect), whereas real network drops (``rcvd=None, sent=None``),
+    abnormal local closes (``sent=Close(1011)``), and peer errors (``rcvd=Close(1008)``)
+    MUST NEVER be swallowed."""
+    websockets_exc = pytest.importorskip("websockets.exceptions")
+    websockets_frames = pytest.importorskip("websockets.frames")
+
+    from flops_agent import InMemoryDatabase, RealtimeSessionBridge, Session
+    from flops_agent.realtime import SessionWriteBackEvent
+    from flops_agent.realtime.client import _WebSocketsAdapter  # pyright: ignore[reportPrivateUsage]
+
+    class _RealisticWS13Conn:
+        """Simulates websockets 13.1 connection behavior (including Protocol.close_code == 1006
+        whenever ``close_rcvd is None``)."""
+
+        def __init__(
+            self,
+            *,
+            initial_frames: Sequence[str] = (),
+            recv_exc: Optional[BaseException] = None,
+            drop_tcp_without_peer_ack_on_close: bool = False,
+        ) -> None:
+            self._q: asyncio.Queue[object] = asyncio.Queue()
+            for f in initial_frames:
+                self._q.put_nowait(f)
+            if recv_exc is not None:
+                self._q.put_nowait(recv_exc)
+            self._drop_on_close = drop_tcp_without_peer_ack_on_close
+            self.close_calls = 0
+            self.close_code: Optional[int] = None
+            self.close_reason: str = ""
+
+        async def send(self, data: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            item = await self._q.get()
+            if isinstance(item, BaseException):
+                raise item
+            return str(item)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_calls += 1
+            if self._drop_on_close:
+                # Realistic websockets 13.1 behavior: peer dropped TCP before echoing Close!
+                # Protocol.close_code returns 1006 (ABNORMAL_CLOSURE) because close_rcvd is None,
+                # and recv() raises ConnectionClosedError(rcvd=None, sent=Close(code, reason)).
+                self.close_code = 1006
+                self.close_reason = ""
+                sent_frame = websockets_frames.Close(code, reason)
+                self._q.put_nowait(websockets_exc.ConnectionClosedError(None, sent_frame))
+            else:
+                self.close_code = code
+                self.close_reason = reason
+
+    class _RealisticTransport:
+        def __init__(self, conn: _RealisticWS13Conn) -> None:
+            self._conn = conn
+
+        async def connect(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            subprotocols: object = (),
+            timeout: float = 30.0,
+        ) -> _WebSocketsAdapter:
+            return _WebSocketsAdapter(self._conn)
+
+    async def _run() -> None:
+        # Case 1: Active session.close(code=1000) -> peer drops TCP without echoing Close
+        # (rcvd=None, sent=Close(1000), conn.close_code=1006) -> CLEAN hangup, NO 1006/reconnect!
+        conn1 = _RealisticWS13Conn(drop_tcp_without_peer_ack_on_close=True)
+        sess1 = await OpenAIRealtimeClient(transport=_RealisticTransport(conn1)).connect()  # type: ignore[arg-type]
+        evs1: List[RealtimeOutputEvent] = []
+
+        async def _consume1() -> None:
+            async for ev in sess1.events():
+                evs1.append(ev)
+
+        t1 = asyncio.create_task(_consume1())
+        await asyncio.sleep(0)
+        await sess1.close(reason="call_ended", code=1000, detail="user_hung_up")
+        await t1
+
+        assert not any(isinstance(e, RealtimeErrorEvent) for e in evs1)
+        assert len(evs1) == 1 and isinstance(evs1[0], RealtimeSessionEnded)
+        assert evs1[0].clean is True
+        assert evs1[0].code == 1000
+        assert evs1[0].reason == "call_ended"
+        assert sess1.state == "closed"
+
+        # Case 2: End-to-end RealtimeSessionBridge.end_call() under the same peer TCP drop ->
+        # clean hangup, zero false errors, pending assistant turn flushed cleanly!
+        import json as _json
+
+        conn2 = _RealisticWS13Conn(
+            initial_frames=[
+                _json.dumps({"type": "response.created", "response": {"id": "r1"}}),
+                _json.dumps({
+                    "type": "response.output_audio_transcript.delta",
+                    "response_id": "r1",
+                    "item_id": "a1",
+                    "delta": "Good bye",
+                }),
+            ],
+            drop_tcp_without_peer_ack_on_close=True,
+        )
+        db2 = InMemoryDatabase()
+        db2.create_session("s_ws13")
+        session2 = Session("s_ws13")
+        bridge2 = RealtimeSessionBridge(
+            client=OpenAIRealtimeClient(transport=_RealisticTransport(conn2)),  # type: ignore[arg-type]
+            session_id="s_ws13",
+            call_id="c_ws13",
+        )
+        await bridge2.start()
+
+        delta_seen2 = asyncio.Event()
+        errors2: List[RealtimeErrorEvent] = []
+        ended2: List[RealtimeSessionEnded] = []
+
+        async def _consume2() -> None:
+            async for ev in bridge2.events():
+                if getattr(ev, "kind", "") == "assistant_transcript.delta":
+                    delta_seen2.set()
+                elif isinstance(ev, RealtimeErrorEvent):
+                    errors2.append(ev)
+                elif isinstance(ev, RealtimeSessionEnded):
+                    ended2.append(ev)
+                elif isinstance(ev, SessionWriteBackEvent):
+                    db2.append_messages(session2.session_id, [dict(m) for m in ev.messages])
+
+        t2 = asyncio.create_task(_consume2())
+        await asyncio.wait_for(delta_seen2.wait(), timeout=1.0)
+        summary2 = await bridge2.end_call(reason="call_ended", code=1000)
+        for wb in summary2.final_write_backs:
+            db2.append_messages(session2.session_id, [dict(m) for m in wb.messages])
+        await t2
+
+        assert errors2 == []
+        assert len(ended2) == 1 and ended2[0].clean is True and ended2[0].code == 1000
+        assert [m["content"] for m in db2.load_messages("s_ws13")] == ["Good bye"]
+
+        # Case 3: Real network drop while open (rcvd=None, sent=None, conn.close_code=1006) ->
+        # MUST NOT be swallowed! Emits 1006 transport_closed + retry_or_reconnect!
+        conn3 = _RealisticWS13Conn(recv_exc=websockets_exc.ConnectionClosedError(None, None))
+        conn3.close_code = 1006
+        sess3 = await OpenAIRealtimeClient(transport=_RealisticTransport(conn3)).connect()  # type: ignore[arg-type]
+        evs3 = [ev async for ev in sess3.events()]
+        assert isinstance(evs3[0], RealtimeErrorEvent)
+        assert evs3[0].category == "transport_closed" and evs3[0].action == "retry_or_reconnect"
+        assert isinstance(evs3[1], RealtimeSessionEnded)
+        assert evs3[1].code == 1006 and evs3[1].clean is False
+        assert sess3.state == "failed"
+
+        # Case 4: Abnormal local close code 1011 without peer ack (rcvd=None, sent=Close(1011)) ->
+        # MUST NOT be treated as clean hangup!
+        conn4 = _RealisticWS13Conn(
+            recv_exc=websockets_exc.ConnectionClosedError(None, websockets_frames.Close(1011, "internal_err"))
+        )
+        conn4.close_code = 1006
+        sess4 = await OpenAIRealtimeClient(transport=_RealisticTransport(conn4)).connect()  # type: ignore[arg-type]
+        evs4 = [ev async for ev in sess4.events()]
+        assert isinstance(evs4[0], RealtimeErrorEvent)
+        assert isinstance(evs4[1], RealtimeSessionEnded) and evs4[1].clean is False
+        assert sess4.state == "failed"
+
+        # Case 5: Peer sent error close 1008 EVEN when client sent Close(1000) ->
+        # MUST NOT be swallowed! Classified as auth / terminate_call!
+        conn5 = _RealisticWS13Conn(
+            recv_exc=websockets_exc.ConnectionClosedError(
+                websockets_frames.Close(1008, "key revoked"),
+                websockets_frames.Close(1000, "call_ended"),
+                rcvd_then_sent=True,
+            )
+        )
+        conn5.close_code = 1008
+        sess5 = await OpenAIRealtimeClient(transport=_RealisticTransport(conn5)).connect()  # type: ignore[arg-type]
+        evs5 = [ev async for ev in sess5.events()]
+        assert isinstance(evs5[0], RealtimeErrorEvent)
+        assert evs5[0].category == "auth" and evs5[0].action == "terminate_call"
+        assert isinstance(evs5[1], RealtimeSessionEnded)
+        assert evs5[1].code == 1008 and evs5[1].clean is False
+        assert sess5.state == "failed"
+
+    asyncio.run(_run())
