@@ -67,7 +67,7 @@ HistoryReplayMode = Literal[
     "instructions_context",
 ]
 
-DanglingToolCallPolicy = Literal["synthesize_abort", "drop", "keep"]
+DanglingToolCallPolicy = Literal["synthesize_unknown", "synthesize_abort", "drop", "keep"]
 
 WriteBackFidelity = Literal[
     "exact_text",
@@ -289,7 +289,7 @@ def build_realtime_history_seed(
     projection_config: Optional[ProjectionConfig] = None,
     include_tool_history: bool = True,
     include_inline_images: bool = False,
-    dangling_tool_call_policy: DanglingToolCallPolicy = "synthesize_abort",
+    dangling_tool_call_policy: DanglingToolCallPolicy = "synthesize_unknown",
 ) -> RealtimeHistorySeed:
     """Build a :class:`RealtimeHistorySeed` from existing canonical ``Session.messages``.
 
@@ -317,9 +317,11 @@ def build_realtime_history_seed(
             messages instead of replacing them with text placeholders.
         dangling_tool_call_policy: How to handle historical ``tool_calls`` that
             have no matching ``role="tool"`` result in the window:
-            - ``"synthesize_abort"`` (default): pair each dangling call with a
-              synthetic aborted :class:`RealtimeHistoryToolResult` so realtime
-              providers neither reject dangling calls nor re-invoke old tools.
+            - ``"synthesize_unknown"`` (default, alias ``"synthesize_abort"``):
+              pair each dangling call with an honest ``status="unknown"``
+              (``cancelled=False``, ``retry_safe=False``) :class:`RealtimeHistoryToolResult`
+              so realtime providers neither reject dangling calls nor assume
+              cancellation succeeded or re-invoke old tools.
             - ``"drop"``: drop the dangling historical tool call.
             - ``"keep"``: preserve as-is (with warning only).
     """
@@ -578,7 +580,7 @@ def build_realtime_history_seed(
     unanswered_ids = [cid for cid in retained_call_ids if cid not in retained_result_ids]
     if unanswered_ids:
         unanswered_set = set(unanswered_ids)
-        if dangling_tool_call_policy == "synthesize_abort":
+        if dangling_tool_call_policy in ("synthesize_unknown", "synthesize_abort"):
             repaired: List[RealtimeHistoryItem] = []
             for it in items:
                 repaired.append(it)
@@ -588,9 +590,18 @@ def build_realtime_history_seed(
                             call_id=it.call_id,
                             output=json.dumps(
                                 {
-                                    "aborted": True,
+                                    "status": "unknown",
+                                    "execution_status": "unknown",
+                                    "delivery_status": "unknown",
+                                    "cancelled": False,
+                                    "retry_safe": False,
                                     "reason": "unanswered_in_prior_history",
                                     "tool_name": it.name,
+                                    "note": (
+                                        "No tool result was recorded in prior session history. "
+                                        "Execution status is unknown; do not assume cancellation "
+                                        "succeeded or blindly re-execute."
+                                    ),
                                 },
                                 ensure_ascii=False,
                             ),
@@ -599,7 +610,10 @@ def build_realtime_history_seed(
                         )
                     )
             items = repaired
-            action_note = "paired with synthetic aborted tool output to prevent protocol errors or re-execution"
+            action_note = (
+                "paired with status='unknown' (cancelled=False, retry_safe=False) "
+                "tool output to prevent protocol errors or blind re-execution"
+            )
         elif dangling_tool_call_policy == "drop":
             items = [
                 it for it in items
@@ -853,10 +867,15 @@ def make_tool_result_message(
     *,
     call_id: str,
     tool_name: Optional[str] = None,
-    ok: bool = True,
+    ok: Optional[bool] = True,
     fidelity: WriteBackFidelity = "exact_structured",
 ) -> Dict[str, Any]:
-    """Build a canonical ``role='tool'`` message paired with ``tool_call_id``."""
+    """Build a canonical ``role='tool'`` message paired with ``tool_call_id``.
+
+    ``ok`` may be ``None`` when execution/delivery status is unknown (so the
+    framework never falsely reports ``ok=False`` for an in-flight tool that may
+    have succeeded externally).
+    """
     return {
         "role": "tool",
         "tool_call_id": tool_call_id,

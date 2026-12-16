@@ -131,28 +131,32 @@ class RealtimeTransportFactory(Protocol):
 def _extract_exc_close_code(exc: Optional[BaseException]) -> Optional[int]:
     if exc is None:
         return None
+    if hasattr(exc, "rcvd"):
+        rcvd = getattr(exc, "rcvd", None)
+        if rcvd is not None:
+            rcvd_code = getattr(rcvd, "code", None)
+            if isinstance(rcvd_code, int) and not isinstance(rcvd_code, bool):
+                return rcvd_code
+        return 1006
     code = getattr(exc, "code", None)
     if isinstance(code, int) and not isinstance(code, bool):
         return code
-    rcvd = getattr(exc, "rcvd", None)
-    if rcvd is not None:
-        rcvd_code = getattr(rcvd, "code", None)
-        if isinstance(rcvd_code, int) and not isinstance(rcvd_code, bool):
-            return rcvd_code
     return None
 
 
 def _extract_exc_close_reason(exc: Optional[BaseException]) -> str:
     if exc is None:
         return ""
+    if hasattr(exc, "rcvd"):
+        rcvd = getattr(exc, "rcvd", None)
+        if rcvd is not None:
+            rcvd_reason = getattr(rcvd, "reason", None)
+            if isinstance(rcvd_reason, str) and rcvd_reason:
+                return rcvd_reason
+        return ""
     reason = getattr(exc, "reason", None)
     if isinstance(reason, str) and reason:
         return reason
-    rcvd = getattr(exc, "rcvd", None)
-    if rcvd is not None:
-        rcvd_reason = getattr(rcvd, "reason", None)
-        if isinstance(rcvd_reason, str) and rcvd_reason:
-            return rcvd_reason
     return ""
 
 

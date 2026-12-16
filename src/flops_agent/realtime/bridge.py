@@ -38,9 +38,10 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple, cast
+from typing import Any, Deque, Dict, List, Literal, Optional, Set, Tuple, cast
 
 from flops_agent.engine.compaction import ProjectionConfig
 from flops_agent.entities.contracts import ToolCall, ToolOutcome
@@ -272,8 +273,9 @@ class RealtimeSessionBridge:
         self._auto_respond_state: Literal["idle", "awaiting_response_done"] = "idle"
         self._auto_respond_target_resp_id: Optional[str] = None
 
-        # Unified wakeable event channel (prevents double-emission, eager pump races, and lost side events)
-        self._side_queue: List[RealtimeOutputEvent] = []
+        # Unified wakeable event channel (FIFO deque popped 1-by-1 so undelivered items remain
+        # safely recoverable by end_call() even when consumer breaks mid-burst).
+        self._side_queue: Deque[RealtimeOutputEvent] = deque()
         self._side_wake: Optional[asyncio.Event] = None
         self._events_consumer_active: bool = False
         self._yielded_wb_keys: Set[str] = set()
@@ -333,25 +335,36 @@ class RealtimeSessionBridge:
         if self._side_wake is not None:
             self._side_wake.set()
 
-    def _pop_side_events(self) -> List[RealtimeOutputEvent]:
+    def _pop_one_side_event(self) -> Optional[RealtimeOutputEvent]:
+        """Atomically pop a SINGLE event from ``_side_queue`` right before yielding it,
+        leaving all subsequent queued events safely inside ``_side_queue`` so an inline
+        ``end_call(); break`` never loses queued write-backs."""
         if not self._side_queue:
-            return []
-        out = list(self._side_queue)
-        self._side_queue.clear()
-        if self._side_wake is not None:
+            if self._side_wake is not None:
+                self._side_wake.clear()
+            return None
+        ev = self._side_queue.popleft()
+        if not self._side_queue and self._side_wake is not None:
             self._side_wake.clear()
-        return out
+        return ev
+
+    def _has_pending_tools_for_response(self, response_id: str) -> bool:
+        """Whether ``response_id`` itself still has unanswered live tool calls.
+
+        Stale pending tools from an earlier cancelled/failed response are isolated
+        by ``response_id`` and NEVER block a newer valid response's auto-respond.
+        """
+        return any(p.response_id == response_id for p in self._pending_tools.values())
 
     def drain_undelivered_write_backs(self) -> Tuple[SessionWriteBackEvent, ...]:
         """Collect any queued :class:`SessionWriteBackEvent` items not yet consumed by :meth:`events`.
 
-        Intended ONLY for callers that drive bridge methods without iterating
-        :meth:`events`. Each returned event is marked delivered so it will never
-        be emitted a second time.
+        Each returned event is marked delivered so it will never be emitted a second time.
         """
         out: List[SessionWriteBackEvent] = []
-        remaining: List[RealtimeOutputEvent] = []
-        for ev in self._side_queue:
+        remaining: Deque[RealtimeOutputEvent] = deque()
+        while self._side_queue:
+            ev = self._side_queue.popleft()
             if isinstance(ev, SessionWriteBackEvent):
                 if ev.idempotency_key not in self._yielded_wb_keys:
                     self._yielded_wb_keys.add(ev.idempotency_key)
@@ -359,6 +372,8 @@ class RealtimeSessionBridge:
             else:
                 remaining.append(ev)
         self._side_queue = remaining
+        if not self._side_queue and self._side_wake is not None:
+            self._side_wake.clear()
         return tuple(out)
 
     # ── Start / lifecycle ────────────────────────────────────────────────────
@@ -906,8 +921,12 @@ class RealtimeSessionBridge:
 
         try:
             while True:
-                # 1. Always drain any already-queued side events first.
-                for side_ev in self._pop_side_events():
+                # 1. Drain any already-queued side events ONE AT A TIME so calling
+                #    ``end_call(); break`` on event #0 leaves event #1..N in _side_queue!
+                while True:
+                    side_ev = self._pop_one_side_event()
+                    if side_ev is None:
+                        break
                     if self._should_yield_event(side_ev):
                         yield side_ev
 
@@ -924,7 +943,10 @@ class RealtimeSessionBridge:
 
                 if wake_task in done:
                     wake_task = None
-                    for side_ev in self._pop_side_events():
+                    while True:
+                        side_ev = self._pop_one_side_event()
+                        if side_ev is None:
+                            break
                         if self._should_yield_event(side_ev):
                             yield side_ev
                 else:
@@ -948,29 +970,34 @@ class RealtimeSessionBridge:
                             continue
 
                     # Update bridge state and place ALL derived events onto _side_queue BEFORE
-                    # yielding ``event``! That way, if the consumer immediately calls
-                    # ``summary = await bridge.end_call(); break`` while handling ``event``
-                    # (e.g. InputAudioCommitted / UserTranscriptDone / AssistantTranscriptDone /
-                    # ResponseDone), every derived write-back is already safely in _side_queue
-                    # and drained in exact causal order into summary.final_write_backs (never
-                    # trapped in a suspended generator local variable).
+                    # yielding ``event``! Combined with 1-by-1 popping below, an inline
+                    # ``end_call(); break`` on ``event`` OR on any earlier side event leaves all
+                    # remaining write-backs safely in _side_queue for end_call() to return.
                     derived = await self._handle_output_event(event)
                     for d_ev in derived:
                         self._enqueue_event(d_ev)
                     if self._should_yield_event(event):
                         yield event
-                    for side_ev in self._pop_side_events():
+                    while True:
+                        side_ev = self._pop_one_side_event()
+                        if side_ev is None:
+                            break
                         if self._should_yield_event(side_ev):
                             yield side_ev
 
             # Drain any side events pushed just before EOF, then flush end-of-call cleanup.
-            for side_ev in self._pop_side_events():
+            while True:
+                side_ev = self._pop_one_side_event()
+                if side_ev is None:
+                    break
                 if self._should_yield_event(side_ev):
                     yield side_ev
             for wb in self._flush_all_on_end(reason=(session.close_reason or "server_close")):
-                if self._should_yield_event(wb):
-                    yield wb
-            for side_ev in self._pop_side_events():
+                self._enqueue_event(wb)
+            while True:
+                side_ev = self._pop_one_side_event()
+                if side_ev is None:
+                    break
                 if self._should_yield_event(side_ev):
                     yield side_ev
         except asyncio.CancelledError:
@@ -1380,21 +1407,30 @@ class RealtimeSessionBridge:
 
         if isinstance(event, ResponseDone):
             resp_id = event.response_id or self._active_response_id
-            if resp_id == self._active_response_id:
+            # Only clear active-response tracking when this ResponseDone matches the currently
+            # active response! A late ResponseDone(r1) arriving AFTER ResponseStarted(r2) +
+            # AssistantAudioDelta(r2) MUST NEVER wipe r2's active item or active response state.
+            is_current_response = (
+                (resp_id is None)
+                or (self._active_response_id is None)
+                or (self._active_response_id == resp_id)
+            )
+            if is_current_response and resp_id == self._active_response_id:
                 self._active_response_id = None
-            # Flush ALL unfinalized assistant turns belonging to this cancelled/incomplete
-            # response (handling dual-modality text.delta + audio.delta without audio_transcript.delta
-            # so cancelled turns are written in exact chronological order, never delayed to hangup!).
+
+            # Flush ALL unfinalized assistant turns belonging ONLY to THIS cancelled/incomplete
+            # response (never touching a newer active response r2's buffers!).
             if event.status in ("cancelled", "incomplete"):
                 flushed_cancel_items: Set[str] = set()
                 candidate_keys: List[Tuple[str, Literal["audio", "text"], int]] = []
-                if self._current_response_assistant_key is not None:
+                if is_current_response and self._current_response_assistant_key is not None:
                     candidate_keys.append(self._current_response_assistant_key)
                 for k, b in self._assistant_turns.items():
                     if k not in candidate_keys and (
                         (resp_id is not None and b.response_id == resp_id)
                         or (
-                            self._current_response_assistant_item_id is not None
+                            is_current_response
+                            and self._current_response_assistant_item_id is not None
                             and b.item_id == self._current_response_assistant_item_id
                         )
                     ):
@@ -1406,7 +1442,6 @@ class RealtimeSessionBridge:
                     if buf.item_id and buf.item_id in flushed_cancel_items:
                         buf.finalized = True
                         continue
-                    # Check if this buffer or a sibling modality buffer for the same item_id has text.
                     has_text = bool(buf.text) or (
                         bool(buf.item_id)
                         and any(
@@ -1426,9 +1461,11 @@ class RealtimeSessionBridge:
                         if buf.item_id:
                             flushed_cancel_items.add(buf.item_id)
                         emitted.append(wb)
-            self._current_response_assistant_key = None
-            self._current_response_assistant_item_id = None
-            self._active_anon_keys.clear()
+
+            if is_current_response:
+                self._current_response_assistant_key = None
+                self._current_response_assistant_item_id = None
+                self._active_anon_keys.clear()
 
             if resp_id is not None:
                 self._response_terminal_status[resp_id] = event.status
@@ -1441,8 +1478,10 @@ class RealtimeSessionBridge:
                         if wb is not None:
                             emitted.append(wb)
 
-                # Explicit auto-respond state machine: consume target match once so it can
-                # NEVER leak to a later response r3!
+                # Explicit auto-respond state machine isolated by response_id:
+                # 1. A stale pending tool from an earlier cancelled r1 NEVER blocks valid r2
+                #    (we check _has_pending_tools_for_response(resp_id), not global _pending_tools!).
+                # 2. A late ResponseDone(r1, cancelled) NEVER wipes _auto_respond_target_resp_id == "r2"!
                 matched_target = (
                     self._auto_respond_state == "awaiting_response_done"
                     and self._auto_respond_target_resp_id == resp_id
@@ -1451,14 +1490,16 @@ class RealtimeSessionBridge:
                     self._reset_auto_respond()
                     if (
                         event.status == "completed"
-                        and not self._pending_tools
+                        and not self._has_pending_tools_for_response(resp_id)
                         and self._active_response_id is None
                         and not self._closing_or_ended
                         and self._session is not None
                         and self._session.is_open
                     ):
                         await self._session.request_response()
-                elif event.status != "completed":
+                elif event.status != "completed" and (
+                    self._auto_respond_target_resp_id in (None, resp_id)
+                ):
                     self._reset_auto_respond()
             return emitted
 
@@ -1802,27 +1843,30 @@ class RealtimeSessionBridge:
                             payload,
                             call_id=self._call_id,
                             tool_name=call.name,
-                            ok=False,
+                            ok=None,
                             fidelity="delivery_unknown",
                         )
                         rt_meta = cast(Dict[str, Any], t_msg["realtime"])
                         rt_meta["execution_status"] = "unknown"
                         rt_meta["delivery_status"] = "unknown"
                         rt_meta["cancelled"] = False
+                        rt_meta["retry_safe"] = False
                         batch.results[call.call_id] = t_msg
                     else:
                         self._tool_calls_aborted += 1
                         payload = json.dumps(
                             {
-                                "status": "not_submitted_before_call_end",
+                                "status": "unknown",
                                 "execution_status": "unknown",
+                                "delivery_status": "not_submitted",
                                 "cancelled": False,
                                 "retry_safe": False,
                                 "reason": f"realtime_call_ended:{reason}",
                                 "tool_name": call.name,
                                 "note": (
                                     "Realtime call ended before a tool result was submitted. "
-                                    "External execution was not cancelled by the framework."
+                                    "External execution was not cancelled by the framework; "
+                                    "verify external state before retrying."
                                 ),
                             },
                             ensure_ascii=False,
@@ -1832,12 +1876,14 @@ class RealtimeSessionBridge:
                             payload,
                             call_id=self._call_id,
                             tool_name=call.name,
-                            ok=False,
+                            ok=None,
                             fidelity="synthetic_abort",
                         )
                         rt_meta = cast(Dict[str, Any], t_msg["realtime"])
                         rt_meta["execution_status"] = "unknown"
+                        rt_meta["delivery_status"] = "not_submitted"
                         rt_meta["cancelled"] = False
+                        rt_meta["retry_safe"] = False
                         batch.results[call.call_id] = t_msg
             if batch.all_answered() or not self._policy.synthesize_aborted_tool_results_on_call_end:
                 wb = self._flush_tool_batch_atomic(batch)

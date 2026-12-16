@@ -304,3 +304,78 @@ def test_audio_format_helpers() -> None:
     assert pcm.openai_beta_format() == "pcm16"
     assert AudioFormat("g711_ulaw", 8000).openai_ga_format() == {"type": "audio/pcmu"}
     assert AudioFormat("g711_alaw", 8000).openai_ga_format() == {"type": "audio/pcma"}
+
+
+def test_round4_real_websockets_connection_closed_adapter_offline() -> None:
+    """Offline simulation of real ``websockets`` ConnectionClosedOK / ConnectionClosedError
+    through ``_WebSocketsAdapter`` and ``OpenAIRealtimeSession`` (NO network, NO API key)."""
+    websockets_exc = pytest.importorskip("websockets.exceptions")
+    websockets_frames = pytest.importorskip("websockets.frames")
+
+    from flops_agent.realtime.client import _WebSocketsAdapter  # pyright: ignore[reportPrivateUsage]
+
+    class _FakeWSConn:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+            self.close_calls = 0
+            self.close_code: Optional[int] = None
+            self.close_reason: str = ""
+
+        async def send(self, data: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            raise self._exc
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_calls += 1
+            self.close_code = code
+            self.close_reason = reason
+
+    class _AdapterTransport:
+        def __init__(self, conn: _FakeWSConn) -> None:
+            self._conn = conn
+
+        async def connect(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            subprotocols: object = (),
+            timeout: float = 30.0,
+        ) -> _WebSocketsAdapter:
+            return _WebSocketsAdapter(self._conn)
+
+    async def _run() -> None:
+        # 1. Clean 1000 close -> clean RealtimeSessionEnded, zero error event
+        ok_close = websockets_frames.Close(1000, "normal bye")
+        conn_ok = _FakeWSConn(websockets_exc.ConnectionClosedOK(ok_close, None))
+        sess_ok = await OpenAIRealtimeClient(transport=_AdapterTransport(conn_ok)).connect()  # type: ignore[arg-type]
+        evs_ok = [ev async for ev in sess_ok.events()]
+        assert len(evs_ok) == 1
+        assert isinstance(evs_ok[0], RealtimeSessionEnded)
+        assert evs_ok[0].clean is True and evs_ok[0].code == 1000
+
+        # 2. Policy violation 1008 -> auth / terminate_call + socket closed!
+        auth_close = websockets_frames.Close(1008, "invalid token")
+        conn_auth = _FakeWSConn(websockets_exc.ConnectionClosedError(auth_close, None))
+        sess_auth = await OpenAIRealtimeClient(transport=_AdapterTransport(conn_auth)).connect()  # type: ignore[arg-type]
+        evs_auth = [ev async for ev in sess_auth.events()]
+        assert isinstance(evs_auth[0], RealtimeErrorEvent)
+        assert evs_auth[0].category == "auth" and evs_auth[0].action == "terminate_call"
+        assert isinstance(evs_auth[1], RealtimeSessionEnded)
+        assert evs_auth[1].code == 1008 and evs_auth[1].clean is False
+        assert conn_auth.close_calls == 1
+
+        # 3. Abnormal 1006 -> transport_closed / retry_or_reconnect + socket closed!
+        abn_close = websockets_frames.Close(1006, "abnormal")
+        conn_abn = _FakeWSConn(websockets_exc.ConnectionClosedError(abn_close, None))
+        sess_abn = await OpenAIRealtimeClient(transport=_AdapterTransport(conn_abn)).connect()  # type: ignore[arg-type]
+        evs_abn = [ev async for ev in sess_abn.events()]
+        assert isinstance(evs_abn[0], RealtimeErrorEvent)
+        assert evs_abn[0].category == "transport_closed" and evs_abn[0].action == "retry_or_reconnect"
+        assert isinstance(evs_abn[1], RealtimeSessionEnded)
+        assert evs_abn[1].code == 1006 and evs_abn[1].clean is False
+        assert conn_abn.close_calls == 1
+
+    asyncio.run(_run())

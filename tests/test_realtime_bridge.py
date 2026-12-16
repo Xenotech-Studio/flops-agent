@@ -181,11 +181,13 @@ def test_bug1_submit_tool_result_failure_preserves_pending_blocks_blind_retry_an
         assert stored[0]["tool_calls"][0]["id"] == "c1"
         assert stored[1]["tool_call_id"] == "c1"
         assert stored[1]["realtime"]["fidelity"] == "delivery_unknown"
+        assert stored[1]["realtime"]["ok"] is None
         assert stored[1]["realtime"]["execution_status"] == "unknown"
         assert stored[1]["realtime"]["delivery_status"] == "unknown"
         assert stored[1]["realtime"]["cancelled"] is False
+        assert stored[1]["realtime"]["retry_safe"] is False
         body = json.loads(stored[1]["content"])
-        assert body["status"] == "unknown" and body["cancelled"] is False and body["retry_safe"] is False
+        assert body["status"] == "unknown" and body["cancelled"] is False and body["retry_safe"] is False and "aborted" not in body
 
     asyncio.run(_run())
 
@@ -1139,9 +1141,11 @@ def test_defect5_concurrent_in_flight_submit_tool_result_and_end_call_no_double_
         assert [m["role"] for m in stored] == ["assistant", "tool"]
         assert stored[1]["tool_call_id"] == "c_race"
         assert stored[1]["realtime"]["fidelity"] == "delivery_unknown"
+        assert stored[1]["realtime"]["ok"] is None
         assert stored[1]["realtime"]["execution_status"] == "unknown"
         assert stored[1]["realtime"]["delivery_status"] == "unknown"
         assert stored[1]["realtime"]["cancelled"] is False
+        assert stored[1]["realtime"]["retry_safe"] is False
         body = json.loads(stored[1]["content"])
         assert body["status"] == "unknown"
         assert body["execution_status"] == "unknown"
@@ -1352,5 +1356,271 @@ def test_round3_defect4_auto_respond_state_machine_no_ghost_response_create_on_r
 
         await bridge.end_call()
         await consumer
+
+    asyncio.run(_run())
+
+
+def test_round4_defect1_break_on_first_side_event_preserves_trailing_writebacks() -> None:
+    """Regression test for Round-4 Defect #1: popping _side_queue 1-by-1 guarantees that
+    breaking after end_call() on RealtimeToolResultRecorded, ResponseInterrupted, or the first
+    of multiple queued SessionWriteBackEvents NEVER loses trailing write-backs."""
+
+    async def _run() -> None:
+        # Variant A: break right on RealtimeToolResultRecorded -> trailing tool_exchange WB preserved!
+        ws_a = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.function_call_arguments.done", "response_id": "r1", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {"type": "response.done", "response": {"id": "r1", "status": "completed"}},
+        ])
+        ws_a.enable_live_queue()
+        db_a = InMemoryDatabase()
+        db_a.create_session("s4a")
+        sess_a = Session("s4a")
+        b_a = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_a)), session_id="s4a", call_id="c4a")
+        await b_a.start()
+
+        async for ev in b_a.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_a, sess_a, ev)
+            elif getattr(ev, "kind", "") == "response.done":
+                await b_a.submit_tool_result("c1", {"val": 7}, ok=True, trigger_response=False)
+            elif getattr(ev, "kind", "") == "tool_result.recorded":
+                # Break right on RealtimeToolResultRecorded BEFORE tool_exchange WB is yielded!
+                summary = await b_a.end_call()
+                for wb in summary.final_write_backs:
+                    _apply_write_back(db_a, sess_a, wb)
+                break
+        msgs_a = db_a.load_messages("s4a")
+        assert [m["role"] for m in msgs_a] == ["assistant", "tool"]
+        assert msgs_a[1]["realtime"]["ok"] is True
+
+        # Variant B: break right on ResponseInterrupted -> trailing interrupted assistant WB preserved!
+        ws_b = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "rb"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "rb", "item_id": "ab", "delta": "Cut off reply"},
+        ])
+        ws_b.enable_live_queue()
+        db_b = InMemoryDatabase()
+        db_b.create_session("s4b")
+        sess_b = Session("s4b")
+        b_b = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_b)), session_id="s4b", call_id="c4b")
+        await b_b.start()
+
+        async for ev in b_b.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_b, sess_b, ev)
+            elif getattr(ev, "kind", "") == "assistant_transcript.delta":
+                await b_b.interrupt(audio_end_ms=250)
+            elif isinstance(ev, ResponseInterrupted):
+                summary = await b_b.end_call()
+                for wb in summary.final_write_backs:
+                    _apply_write_back(db_b, sess_b, wb)
+                break
+        msgs_b = db_b.load_messages("s4b")
+        assert len(msgs_b) == 1 and msgs_b[0]["content"] == "Cut off reply" and msgs_b[0]["realtime"]["interrupted"] is True
+
+        # Variant C: two queued SessionWriteBackEvents -> break on #1 -> #2 returned by end_call()!
+        ws_c = _ScriptedWS([])
+        ws_c.enable_live_queue()
+        db_c = InMemoryDatabase()
+        db_c.create_session("s4c")
+        sess_c = Session("s4c")
+        b_c = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_c)), session_id="s4c", call_id="c4c")
+        await b_c.start()
+        await b_c.send_text("msg1", trigger_response=False)
+        await b_c.send_text("msg2", trigger_response=False)
+
+        async for ev in b_c.events():
+            if isinstance(ev, SessionWriteBackEvent):
+                _apply_write_back(db_c, sess_c, ev)
+                summary = await b_c.end_call()
+                for wb in summary.final_write_backs:
+                    _apply_write_back(db_c, sess_c, wb)
+                break
+        assert [m["content"] for m in db_c.load_messages("s4c")] == ["msg1", "msg2"]
+
+        # Variant D: EXTERNAL concurrent end_call(emit_to_events=False) while consumer is paused
+        # on side event #1 -> zero loss, zero duplicate across consumer + summary.final_write_backs!
+        ws_d = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "rd"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "rd", "item_id": "ad", "delta": "Partial assistant"},
+        ])
+        ws_d.enable_live_queue()
+        db_d = InMemoryDatabase()
+        db_d.create_session("s4d")
+        sess_d = Session("s4d")
+        b_d = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_d)), session_id="s4d", call_id="c4d")
+        await b_d.start()
+        await b_d.send_text("ext1", trigger_response=False)
+        await b_d.send_text("ext2", trigger_response=False)
+
+        on_first_wb = asyncio.Event()
+        resume_consumer = asyncio.Event()
+        seen_keys_d: List[str] = []
+
+        async def _consumer_d() -> None:
+            async for ev in b_d.events():
+                if isinstance(ev, SessionWriteBackEvent):
+                    seen_keys_d.append(ev.idempotency_key)
+                    _apply_write_back(db_d, sess_d, ev)
+                    if len(seen_keys_d) == 1:
+                        on_first_wb.set()
+                        await resume_consumer.wait()
+
+        task_d = asyncio.create_task(_consumer_d())
+        await asyncio.wait_for(on_first_wb.wait(), timeout=1.0)
+        summary_d = await b_d.end_call()
+        for wb in summary_d.final_write_backs:
+            seen_keys_d.append(wb.idempotency_key)
+            _apply_write_back(db_d, sess_d, wb)
+        resume_consumer.set()
+        await task_d
+
+        # No duplicate idempotency keys across consumer + final_write_backs, and all messages persisted
+        assert len(seen_keys_d) == len(set(seen_keys_d))
+        assert [m["content"] for m in db_d.load_messages("s4d")] == ["ext1", "ext2"]
+
+        # Variant E: EXTERNAL concurrent end_call(emit_to_events=True) while consumer drains to EOF
+        # -> consumer receives all queued + terminal write-backs with zero loss and zero duplicates!
+        ws_e = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "re"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "re", "item_id": "ae", "delta": "Tail reply"},
+        ])
+        ws_e.enable_live_queue()
+        db_e = InMemoryDatabase()
+        db_e.create_session("s4e")
+        sess_e = Session("s4e")
+        b_e = RealtimeSessionBridge(client=OpenAIRealtimeClient(transport=_ScriptedTransport(ws_e)), session_id="s4e", call_id="c4e")
+        await b_e.start()
+        await b_e.send_text("e1", trigger_response=False)
+        await b_e.send_text("e2", trigger_response=False)
+
+        delta_seen_e = asyncio.Event()
+        seen_keys_e: List[str] = []
+
+        async def _consumer_e() -> None:
+            async for ev in b_e.events():
+                if isinstance(ev, SessionWriteBackEvent):
+                    seen_keys_e.append(ev.idempotency_key)
+                    _apply_write_back(db_e, sess_e, ev)
+                elif getattr(ev, "kind", "") == "assistant_transcript.delta":
+                    delta_seen_e.set()
+
+        task_e = asyncio.create_task(_consumer_e())
+        await asyncio.wait_for(delta_seen_e.wait(), timeout=1.0)
+        summary_e = await b_e.end_call(emit_to_events=True)
+        assert summary_e.final_write_backs == ()
+        await task_e
+
+        assert len(seen_keys_e) == len(set(seen_keys_e))
+        assert [m["content"] for m in db_e.load_messages("s4e")] == ["e1", "e2", "Tail reply"]
+
+    asyncio.run(_run())
+
+
+def test_round4_defect2_cancelled_r1_stale_pending_tool_does_not_deadlock_valid_r2_auto_respond() -> None:
+    """Regression test for Round-4 Defect #2: a stale pending tool from cancelled r1 MUST NOT
+    deadlock valid r2's auto-respond, and when the stale tool later completes it MUST NOT
+    trigger a duplicate response.create."""
+
+    async def _run() -> None:
+        ws = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.function_call_arguments.done", "response_id": "r1", "call_id": "c1_stale", "name": "slow_old", "arguments": "{}"},
+            {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}},
+            {"type": "response.created", "response": {"id": "r2"}},
+            {"type": "response.function_call_arguments.done", "response_id": "r2", "call_id": "c2_valid", "name": "fast_new", "arguments": "{}"},
+        ])
+        ws.enable_live_queue()
+        client = OpenAIRealtimeClient(transport=_ScriptedTransport(ws))
+        bridge = RealtimeSessionBridge(client=client, session_id="conv_r4d2")
+        await bridge.start()
+
+        c2_seen = asyncio.Event()
+        r2_done = asyncio.Event()
+
+        async def _consume() -> None:
+            async for ev in bridge.events():
+                if isinstance(ev, RealtimeToolCallRequested) and ev.call_id == "c2_valid":
+                    c2_seen.set()
+                elif getattr(ev, "kind", "") == "response.done" and getattr(ev, "response_id", None) == "r2":
+                    r2_done.set()
+
+        consumer = asyncio.create_task(_consume())
+        await asyncio.wait_for(c2_seen.wait(), timeout=1.0)
+
+        # c2 completes BEFORE ResponseDone(r2) while c1_stale from cancelled r1 is still pending!
+        assert "c1_stale" in bridge.pending_tool_calls
+        await bridge.submit_tool_result("c2_valid", {"ok": True}, ok=True)
+        assert [f["type"] for f in ws.sent].count("response.create") == 0
+
+        # ResponseDone(r2, completed) arrives -> MUST trigger response.create ONCE despite c1_stale!
+        ws.push_live({"type": "response.done", "response": {"id": "r2", "status": "completed"}})
+        await asyncio.wait_for(r2_done.wait(), timeout=1.0)
+        assert [f["type"] for f in ws.sent].count("response.create") == 1
+
+        # Later, c1_stale finishes in background -> submits cleanly with ok=False preserved,
+        # but MUST NOT trigger a second response.create (r1 was cancelled)!
+        await bridge.submit_tool_result("c1_stale", {"err": "late"}, ok=False)
+        assert [f["type"] for f in ws.sent].count("response.create") == 1
+
+        summary = await bridge.end_call()
+        await consumer
+        assert summary.tool_calls_completed == 2
+        assert summary.tool_calls_aborted == 0
+        assert summary.tool_calls_uncertain == 0
+
+    asyncio.run(_run())
+
+
+def test_round4_defect3_late_response_done_r1_after_r2_started_does_not_wipe_r2_active_item() -> None:
+    """Regression test for Round-4 Defect #3: late ResponseDone(r1) arriving AFTER
+    ResponseStarted(r2) + AssistantAudioDelta(r2) MUST NOT erase r2's active state or item_id."""
+
+    async def _run() -> None:
+        ws = _ScriptedWS([
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.output_audio_transcript.delta", "response_id": "r1", "item_id": "item_r1", "delta": "Old r1"},
+            {"type": "response.created", "response": {"id": "r2"}},
+            {"type": "response.output_audio.delta", "response_id": "r2", "item_id": "item_r2", "delta": base64.b64encode(b"\x01\x02").decode()},
+            {"type": "response.output_audio_transcript.delta", "response_id": "r2", "item_id": "item_r2", "delta": "Speaking r2"},
+            {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}},
+        ])
+        ws.enable_live_queue()
+        client = OpenAIRealtimeClient(transport=_ScriptedTransport(ws))
+        db = InMemoryDatabase()
+        db.create_session("conv_r4d3")
+        session = Session("conv_r4d3")
+        bridge = RealtimeSessionBridge(client=client, session_id="conv_r4d3", call_id="c_r4d3")
+        await bridge.start()
+
+        r1_late_done = asyncio.Event()
+
+        async def _consume() -> None:
+            async for ev in bridge.events():
+                if isinstance(ev, SessionWriteBackEvent):
+                    _apply_write_back(db, session, ev)
+                elif getattr(ev, "kind", "") == "response.done" and getattr(ev, "response_id", None) == "r1":
+                    r1_late_done.set()
+
+        consumer = asyncio.create_task(_consume())
+        await asyncio.wait_for(r1_late_done.wait(), timeout=1.0)
+
+        int_ev = await bridge.interrupt(audio_end_ms=350)
+        assert int_ev.response_id == "r2"
+        assert int_ev.item_id == "item_r2"
+        assert int_ev.truncated_at_ms == 350
+        trunc = next(f for f in ws.sent if f["type"] == "conversation.item.truncate")
+        assert trunc["item_id"] == "item_r2" and trunc["audio_end_ms"] == 350
+        cancel = next(f for f in ws.sent if f["type"] == "response.cancel")
+        assert cancel["response_id"] == "r2"
+
+        summary = await bridge.end_call()
+        for wb in summary.final_write_backs:
+            _apply_write_back(db, session, wb)
+        await consumer
+
+        stored = db.load_messages("conv_r4d3")
+        assert [m["content"] for m in stored] == ["Old r1", "Speaking r2"]
 
     asyncio.run(_run())

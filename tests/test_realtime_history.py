@@ -122,12 +122,20 @@ def test_history_seed_flags_non_recoverable_audio_reasoning_media_and_repairs_da
     assert seed.contains_unrecoverable_audio is True
     assert seed.lossless is False
 
-    # Default policy='synthesize_abort' pairs call_dangling with a synthetic aborted output!
+    # Default policy='synthesize_unknown' pairs call_dangling with honest status='unknown'
+    # (cancelled=False, retry_safe=False, never claiming aborted=True)!
+    import json
     assert isinstance(seed.items[-2], RealtimeHistoryToolCall)
     assert seed.items[-2].call_id == "call_dangling"
     assert isinstance(seed.items[-1], RealtimeHistoryToolResult)
     assert seed.items[-1].call_id == "call_dangling"
-    assert "unanswered_in_prior_history" in seed.items[-1].output
+    body = json.loads(seed.items[-1].output)
+    assert body["status"] == "unknown"
+    assert body["execution_status"] == "unknown"
+    assert body["cancelled"] is False
+    assert body["retry_safe"] is False
+    assert "aborted" not in body
+    assert body["reason"] == "unanswered_in_prior_history"
 
     # Policy='drop' removes the dangling call entirely.
     seed_drop = build_realtime_history_seed(
