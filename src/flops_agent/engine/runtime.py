@@ -27,11 +27,14 @@ from __future__ import annotations
 
 from typing_extensions import override
 import asyncio
+from contextvars import copy_context
+import functools
 import logging
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, MutableSequence, Optional, Tuple, Type, Union, cast
+from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, MutableSequence, Optional, Tuple, Type, TypeVar, Union, cast
 
 from .execution import Coalescer, Run, RunPool, SessionRunActiveError
 from flops_agent.entities.query import Query
@@ -49,6 +52,42 @@ from flops_agent.wire import WireCodec
 
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+
+async def _to_thread_shielded(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Run ``fn`` in the default executor with contextvars copied, waiting for
+    any in-flight worker thread to complete before propagating cancellation.
+
+    Python worker threads cannot be interrupted mid-call. Returning early on
+    :exc:`asyncio.CancelledError` would release the caller's per-session lock
+    while the thread is still writing to the database or mutating a session
+    container, allowing cancellation settlement or another writer on the same
+    session to overlap it.
+    """
+    loop = asyncio.get_running_loop()
+    ctx = copy_context()
+    fut = loop.run_in_executor(None, ctx.run, functools.partial(fn, *args, **kwargs))
+    cancelled: Optional[asyncio.CancelledError] = None
+    while not fut.done():
+        try:
+            await asyncio.shield(fut)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except BaseException:
+            if cancelled is None:
+                raise
+            # Thread failed while draining after cancellation; retrieve and log
+            # below so the future never emits an unretrieved-exception warning.
+            break
+    if cancelled is not None:
+        if not fut.cancelled():
+            err = fut.exception()
+            if err is not None:
+                logger.error("Session database worker failed during cancellation", exc_info=err)
+        raise cancelled
+    return fut.result()
 
 
 #: Transient exceptions recognized by name by the built-in conservative classifier
@@ -233,24 +272,47 @@ class Runtime:
         self.on_session_run_cleared: Any = None
         # Database methods are synchronous protocol calls. Async framework
         # paths route them through this per-session lane so a marker patch
-        # cannot overtake a history write for the same session.
-        self._database_locks: Dict[Tuple[str, str], "asyncio.Lock"] = {}
+        # cannot overtake a history write for the same session. Keyed per
+        # running event loop with weak references so idle locks do not leak
+        # and repeated asyncio.run() calls never reuse a stale loop-bound lock.
+        self._database_locks_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, weakref.WeakValueDictionary[Tuple[str, str], asyncio.Lock]]" = (
+            weakref.WeakKeyDictionary()
+        )
+        self._database_locks_fallback: "weakref.WeakValueDictionary[Tuple[str, str], asyncio.Lock]" = (
+            weakref.WeakValueDictionary()
+        )
 
     def _database_lock_for(self, session_id: str, owner_id: str) -> "asyncio.Lock":
         key = (owner_id, session_id)
-        lock = self._database_locks.get(key)
+        locks: weakref.WeakValueDictionary[Tuple[str, str], asyncio.Lock]
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            locks = self._database_locks_fallback
+        else:
+            existing_locks = self._database_locks_by_loop.get(loop)
+            if existing_locks is None:
+                new_locks: weakref.WeakValueDictionary[Tuple[str, str], asyncio.Lock] = (
+                    weakref.WeakValueDictionary()
+                )
+                self._database_locks_by_loop[loop] = new_locks
+                locks = new_locks
+            else:
+                locks = existing_locks
+        lock = locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
-            self._database_locks[key] = lock
+            locks[key] = lock
         return lock
 
     def _database_lock(self, session: Session) -> "asyncio.Lock":
         return self._database_lock_for(session.session_id, session.owner_id)
 
     async def _database_call(self, session: Session, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """Run one session-scoped database operation off-loop, in order."""
-        async with self._database_lock(session):
-            return await asyncio.to_thread(fn, *args, **kwargs)
+        """Run one session-scoped database operation off-loop, serialized and cancel-shielded."""
+        lock = self._database_lock(session)
+        async with lock:
+            return await _to_thread_shielded(fn, *args, **kwargs)
 
     # ── Per-session run-state convenience surface ───────────────────────────
 
@@ -366,16 +428,42 @@ class Runtime:
                 session.session_id, list(fields),
             )
 
-    async def _patch_session_meta_async(self, session: Session, fields: Dict[str, Any]) -> None:
-        """Async counterpart for framework lifecycle paths."""
+    async def patch_session_meta(
+        self,
+        session: Session,
+        patch: Mapping[str, Any],
+        *,
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Partially update persisted session metadata in the session's I/O lane.
+
+        Follows :meth:`Database.patch_meta` semantics (``None`` deletes a field;
+        an empty patch or a database without ``patch_meta`` is a no-op). Runs
+        off-loop, serialized with history and lifecycle marker writes for the
+        same session, and waits for an in-flight worker thread to finish before
+        propagating :exc:`asyncio.CancelledError`.
+        """
         database = self.database
-        patch = getattr(database, "patch_meta", None)
-        if database is None or patch is None:
+        patch_fn = getattr(database, "patch_meta", None)
+        if database is None or patch_fn is None or not patch:
+            return
+        payload = dict(patch)
+        lock = self._database_lock(session)
+        async with lock:
+            await _to_thread_shielded(
+                patch_fn,
+                session.session_id,
+                payload,
+                owner_id=session.owner_id,
+                keys=keys,
+            )
+
+    async def _patch_session_meta_async(self, session: Session, fields: Dict[str, Any]) -> None:
+        """Best-effort async counterpart for framework lifecycle paths."""
+        if not fields:
             return
         try:
-            await self._database_call(
-                session, patch, session.session_id, dict(fields), owner_id=session.owner_id
-            )
+            await self.patch_session_meta(session, fields)
         except Exception:
             logger.exception(
                 "patch session meta failed session=%s fields=%s",
@@ -547,11 +635,12 @@ class Runtime:
     ) -> None:
         database = self.database
         try:
-            async with self._database_lock(session):
+            lock = self._database_lock(session)
+            async with lock:
                 stored = ""
                 if database is not None:
                     try:
-                        meta_now = await asyncio.to_thread(
+                        meta_now = await _to_thread_shielded(
                             database.load_meta, session.session_id, owner_id=session.owner_id
                         ) or {}
                         stored = str(meta_now.get(session.active_run_field) or "").strip()
@@ -569,7 +658,7 @@ class Runtime:
                 if database is not None:
                     patch = getattr(database, "patch_meta", None)
                     if patch is not None:
-                        await asyncio.to_thread(
+                        await _to_thread_shielded(
                             patch, session.session_id,
                             {session.active_run_field: None, session.active_run_started_field: None},
                             owner_id=session.owner_id,
@@ -789,11 +878,12 @@ class Runtime:
     ) -> None:
         database = self.database
         try:
-            async with self._database_lock(session):
+            lock = self._database_lock(session)
+            async with lock:
                 stored: Any = None
                 if database is not None:
                     try:
-                        meta_now = await asyncio.to_thread(
+                        meta_now = await _to_thread_shielded(
                             database.load_meta, session.session_id, owner_id=session.owner_id
                         ) or {}
                         stored = meta_now.get(session.suspended_field)
@@ -817,7 +907,7 @@ class Runtime:
                 if database is not None:
                     patch = getattr(database, "patch_meta", None)
                     if patch is not None:
-                        await asyncio.to_thread(
+                        await _to_thread_shielded(
                             patch, session.session_id, {session.suspended_field: None},
                             owner_id=session.owner_id,
                         )
@@ -975,8 +1065,9 @@ class Runtime:
         environment for zero-knowledge decryption) are carried across
         automatically by to_thread.
         """
-        async with self._database_lock_for(session_id, owner_id):
-            return await asyncio.to_thread(
+        lock = self._database_lock_for(session_id, owner_id)
+        async with lock:
+            return await _to_thread_shielded(
                 self.load_session_sync,
                 session_id,
                 owner_id=owner_id,
@@ -1009,8 +1100,9 @@ class Runtime:
     async def save_session(self, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> None:
         """Async write-back (a thread-pool wrapper around
         :meth:`save_session_sync`, for the same reasons as load)."""
-        async with self._database_lock(session):
-            await asyncio.to_thread(self.save_session_sync, session, keys=keys)
+        lock = self._database_lock(session)
+        async with lock:
+            await _to_thread_shielded(self.save_session_sync, session, keys=keys)
 
     async def persist_session_delta(
         self, session: Session, *, keys: Optional[Mapping[str, Any]] = None
@@ -1019,8 +1111,9 @@ class Runtime:
         database = self.database
         if database is None:
             return 0
-        async with self._database_lock(session):
-            return await asyncio.to_thread(sync_session, database, session, keys=keys)
+        lock = self._database_lock(session)
+        async with lock:
+            return await _to_thread_shielded(sync_session, database, session, keys=keys)
 
     async def replace_session_message(
         self, session: Session, index: int, *, keys: Optional[Mapping[str, Any]] = None
@@ -1030,8 +1123,9 @@ class Runtime:
         replace = getattr(database, "replace_message", None)
         if database is None or replace is None or not (0 <= index < len(session.messages)):
             return
-        async with self._database_lock(session):
-            await asyncio.to_thread(
+        lock = self._database_lock(session)
+        async with lock:
+            await _to_thread_shielded(
                 replace, session.session_id, index, session.messages[index],
                 owner_id=session.owner_id, keys=keys,
             )
@@ -1301,6 +1395,9 @@ class Runtime:
         # in-flight run — if each derived instance had its own pool, the base
         # runtime's shutdown() would find nothing left to sweep.
         derived.runs = self.runs
+        if derived.database is self.database:
+            derived._database_locks_by_loop = self._database_locks_by_loop
+            derived._database_locks_fallback = self._database_locks_fallback
         return derived
 
     @override

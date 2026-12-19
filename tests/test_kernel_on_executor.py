@@ -106,7 +106,76 @@ def test_host_copy_wins_and_defaults_fill_in():
     print("test_host_copy_wins_and_defaults_fill_in OK")
 
 
+def test_framework_basic_tools_stay_product_neutral():
+    by_name = {t["function"]["name"]: t for t in BASIC_TOOLS}
+    exec_desc = by_name["local_exec_command"]["function"]["description"]
+    read_desc = by_name["local_read_file"]["function"]["description"]
+    for leaked in (
+        "tmp/` is exempt from review",
+        "the server wraps it for you",
+        "LD_LIBRARY_PATH",
+        "local_terminal_open",
+        "local_file_to_attachment_url",
+        "basic tools package docs",
+    ):
+        assert leaked not in exec_desc, f"Flops-specific text leaked into local_exec_command: {leaked}"
+        assert leaked not in read_desc, f"Flops-specific text leaked into local_read_file: {leaked}"
+    exec_props = by_name["local_exec_command"]["function"]["parameters"]["properties"]
+    assert {
+        "description", "command", "cwd", "timeout_seconds", "background",
+        "use_wsl", "device_id", "conda_env", "conda_prefix", "venv",
+    } <= set(exec_props)
+    for k in ("conda_env", "conda_prefix", "venv"):
+        assert "basic tools package docs" not in exec_props[k]["description"]
+    read_props = by_name["local_read_file"]["function"]["parameters"]["properties"]
+    assert {"device_id", "path", "file_path", "max_bytes", "offset", "limit"} <= set(read_props)
+    print("test_framework_basic_tools_stay_product_neutral OK")
+
+
+def test_register_on_executor_package_tool_definitions_override_and_validation():
+    reg = ToolRegistry()
+    custom_exec = {
+        "type": "function",
+        "function": {
+            "name": "local_exec_command",
+            "description": "Custom host exec description",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    }
+    names = register_on_executor_package(reg, tool_definitions={"local_exec_command": custom_exec})
+    assert names == [t["function"]["name"] for t in BASIC_TOOLS]
+    registered = {t["function"]["name"]: t for t in reg.tools_for_domain(BASIC_PATH)}
+    assert registered["local_exec_command"]["function"]["description"] == "Custom host exec description"
+    assert reg.is_executor_routed("local_exec_command")
+    assert reg.tools[BASIC_PATH]["local_exec_command"]["_requires"] == BASIC_TOOL_REQUIRES["local_exec_command"]
+    # Mutating caller dict must not affect the registered copy, and framework defaults stay untouched.
+    custom_exec["function"]["description"] = "mutated"
+    assert reg.tools[BASIC_PATH]["local_exec_command"]["function"]["description"] == "Custom host exec description"
+    assert BASIC_TOOLS[0]["function"]["description"] != "Custom host exec description"
+
+    # Unknown tool override key raises ValueError.
+    try:
+        register_on_executor_package(ToolRegistry(), tool_definitions={"local_nonexistent": _tool("local_nonexistent")})
+        raise AssertionError("expected ValueError for unknown tool override")
+    except ValueError:
+        pass
+
+    # Mismatched function.name raises ValueError.
+    try:
+        register_on_executor_package(ToolRegistry(), tool_definitions={"local_exec_command": _tool("wrong_name")})
+        raise AssertionError("expected ValueError for mismatched function.name")
+    except ValueError:
+        pass
+    print("test_register_on_executor_package_tool_definitions_override_and_validation OK")
+
+
 if __name__ == "__main__":
     test_route_annotation_drives_dispatch()
     test_on_executor_package_registers_nine_routed_tools()
     test_host_copy_wins_and_defaults_fill_in()
+    test_framework_basic_tools_stay_product_neutral()
+    test_register_on_executor_package_tool_definitions_override_and_validation()

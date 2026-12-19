@@ -82,8 +82,136 @@ def test_exempt_flag_off_restores_old_behavior():
         "with the exemption off, isMeta reverts to being trimmed"
 
 
+def test_default_does_not_equate_is_system_with_ismeta():
+    """Default compat field is 'isMeta'; 'is_system' must NOT be silently exempted."""
+    body = _wechat_notification_body()
+    messages = [
+        {"role": "user", "content": body, "is_system": True},
+        {"role": "user", "content": "最新用户消息。"},
+    ]
+    users = _project(messages)
+    assert users[0]["content"] != body and len(users[0]["content"]) <= 600 + 64
+
+
+def test_custom_exempt_field_is_system_and_empty_field():
+    body = _wechat_notification_body()
+    messages = [
+        {"role": "user", "content": body, "is_system": True},
+        {"role": "user", "content": body, "isMeta": True},
+        {"role": "user", "content": "最新消息。"},
+    ]
+    cfg_sys = ProjectionConfig(user_soft_trim_exempt_field="is_system")
+    out_sys = [
+        m for m in cfg_sys.expand_canonical_to_llm_messages(messages, format_metadata=_fmt)
+        if m.get("role") == "user"
+    ]
+    assert out_sys[0]["content"] == body, "configured is_system marker must be exempt"
+    assert out_sys[1]["content"] != body, "unconfigured isMeta must be trimmed when field='is_system'"
+
+    cfg_empty = ProjectionConfig(user_soft_trim_exempt_field="")
+    out_empty = [
+        m for m in cfg_empty.expand_canonical_to_llm_messages(messages, format_metadata=_fmt)
+        if m.get("role") == "user"
+    ]
+    assert out_empty[0]["content"] != body and out_empty[1]["content"] != body
+
+
+def test_custom_predicate_and_master_switch_and_null_markers():
+    body = _wechat_notification_body()
+    messages = [
+        {"role": "user", "content": body, "kind": "structured_notice"},
+        {"role": "user", "content": body, "isMeta": True},
+        {"role": "user", "content": body, "isMeta": None},
+        {"role": "user", "content": None, "isMeta": True},
+        {"role": "user", "content": "最新消息。"},
+    ]
+    cfg_pred = ProjectionConfig(
+        user_soft_trim_exempt_predicate=lambda m: m.get("kind") == "structured_notice",
+    )
+    out = [
+        m for m in cfg_pred.expand_canonical_to_llm_messages(messages, format_metadata=_fmt)
+        if m.get("role") == "user"
+    ]
+    assert out[0]["content"] == body, "predicate match is exempt"
+    assert out[1]["content"] != body, "predicate overrides field instead of widening exemption"
+    assert out[2]["content"] != body, "falsy/None marker is never exempt"
+    assert out[3]["content"] is None, "null content preserved cleanly"
+
+    # Master switch off overrides predicate too.
+    cfg_off = ProjectionConfig(
+        user_msg_soft_trim_exempt_meta=False,
+        user_soft_trim_exempt_predicate=lambda _m: True,
+    )
+    out_off = [
+        m for m in cfg_off.expand_canonical_to_llm_messages(messages[:2] + messages[-1:], format_metadata=_fmt)
+        if m.get("role") == "user"
+    ]
+    assert out_off[0]["content"] != body and out_off[1]["content"] != body
+
+
+def test_realtime_and_normal_paths_consistent_and_stable_compaction_roundtrip():
+    from flops_agent.engine import stable_compaction as stable
+    from flops_agent.engine.compaction import CompactionPolicy
+    from flops_agent.realtime.history import RealtimeHistoryMessage, build_realtime_history_seed
+
+    body = _wechat_notification_body() * 8  # > 4000 chars (exceeds user_latest_msg_min_chars too)
+    assert len(body) > 4000
+    cases = [
+        (ProjectionConfig(user_latest_msg_min_chars=500), True, False),
+        (ProjectionConfig(user_latest_msg_min_chars=500, user_soft_trim_exempt_field="is_system"), False, True),
+        (ProjectionConfig(user_latest_msg_min_chars=500, user_msg_soft_trim_exempt_meta=False), False, False),
+        (
+            ProjectionConfig(
+                user_latest_msg_min_chars=500,
+                user_soft_trim_exempt_predicate=lambda m: bool(m.get("is_system")),
+            ),
+            False,
+            True,
+        ),
+    ]
+    msgs = [
+        {"role": "user", "content": body, "isMeta": True},
+        {"role": "user", "content": body, "is_system": True},
+        {"role": "user", "content": "tail"},
+    ]
+    for cfg, expect_meta_exempt, expect_sys_exempt in cases:
+        normal_users = [
+            m for m in cfg.expand_canonical_to_llm_messages(msgs, format_metadata=_fmt)
+            if m.get("role") == "user"
+        ]
+        seed = build_realtime_history_seed(msgs, projection_config=cfg, max_history_chars=200_000)
+        rt_users = [it for it in seed.items if isinstance(it, RealtimeHistoryMessage) and it.role == "user"]
+        assert (normal_users[0]["content"] == body) is expect_meta_exempt
+        assert (rt_users[0].text == body) is expect_meta_exempt
+        assert (normal_users[1]["content"] == body) is expect_sys_exempt
+        assert (rt_users[1].text == body) is expect_sys_exempt
+
+    # stable_compaction parameters / frozen_config preserve field and never clobber runtime predicate.
+    pred = lambda m: m.get("kind") == "notice"  # noqa: E731
+    cfg_st = ProjectionConfig(user_soft_trim_exempt_field="is_system", user_soft_trim_exempt_predicate=pred)
+    policy = CompactionPolicy()
+    state = stable.initial_state(cfg_st, policy, msgs[:1], None, format_metadata=_fmt)
+    assert state["parameters"]["projection"]["user_soft_trim_exempt_field"] == "is_system"
+    assert "user_soft_trim_exempt_predicate" not in state["parameters"]["projection"]
+    frozen = stable.frozen_config(cfg_st, state)
+    assert frozen.user_soft_trim_exempt_field == "is_system"
+    assert frozen.user_soft_trim_exempt_predicate is pred
+
+    # Legacy persisted state without user_soft_trim_exempt_field still loads cleanly.
+    legacy_state = dict(state)
+    legacy_params = {"projection": dict(state["parameters"]["projection"]), "compaction": dict(state["parameters"]["compaction"]), "renderer": state["parameters"]["renderer"]}
+    legacy_params["projection"].pop("user_soft_trim_exempt_field", None)
+    legacy_state["parameters"] = legacy_params
+    frozen_legacy = stable.frozen_config(ProjectionConfig(), legacy_state)
+    assert frozen_legacy.user_soft_trim_exempt_field == "isMeta"
+
+
 if __name__ == "__main__":
     test_ismeta_notification_survives_soft_trim()
     test_real_user_paste_still_trimmed()
     test_exempt_flag_off_restores_old_behavior()
+    test_default_does_not_equate_is_system_with_ismeta()
+    test_custom_exempt_field_is_system_and_empty_field()
+    test_custom_predicate_and_master_switch_and_null_markers()
+    test_realtime_and_normal_paths_consistent_and_stable_compaction_roundtrip()
     print("OK")

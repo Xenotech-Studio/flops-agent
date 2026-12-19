@@ -221,7 +221,7 @@ def test_history_seed_inline_images_budget_trimming_and_is_meta_exempt() -> None
     assert isinstance(seed.items[-1], RealtimeHistoryMessage)
     assert seed.items[-1].text == "Latest short question"
 
-    # isMeta / is_system companion user messages must NOT be soft-trimmed.
+    # Exemption strictly follows ProjectionConfig (no implicit equating of isMeta and is_system).
     meta_seed = build_realtime_history_seed(
         [
             {"role": "user", "content": long_meta, "isMeta": True},
@@ -233,7 +233,27 @@ def test_history_seed_inline_images_budget_trimming_and_is_meta_exempt() -> None
     assert isinstance(meta_seed.items[0], RealtimeHistoryMessage)
     assert meta_seed.items[0].text == long_meta
     assert isinstance(meta_seed.items[1], RealtimeHistoryMessage)
-    assert meta_seed.items[1].text == long_meta
+    assert meta_seed.items[1].text != long_meta
+
+    cfg_sys = ProjectionConfig(
+        tool_soft_trim_max_chars=500,
+        tool_soft_trim_head_chars=150,
+        tool_soft_trim_tail_chars=150,
+        user_latest_msg_min_chars=500,
+        user_soft_trim_exempt_field="is_system",
+    )
+    sys_seed = build_realtime_history_seed(
+        [
+            {"role": "user", "content": long_meta, "isMeta": True},
+            {"role": "user", "content": long_meta, "is_system": True},
+        ],
+        projection_config=cfg_sys,
+        max_history_chars=50_000,
+    )
+    assert isinstance(sys_seed.items[0], RealtimeHistoryMessage)
+    assert sys_seed.items[0].text != long_meta
+    assert isinstance(sys_seed.items[1], RealtimeHistoryMessage)
+    assert sys_seed.items[1].text == long_meta
 
 
 def test_canonical_write_back_messages_are_session_and_compaction_compatible() -> None:

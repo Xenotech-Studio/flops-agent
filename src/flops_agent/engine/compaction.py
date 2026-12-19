@@ -235,13 +235,26 @@ class ProjectionConfig:
     #: Regime B: the character floor that the latest user message is always allowed to keep,
     #: no matter how tight the remaining budget is.
     user_latest_msg_min_chars: int = 4_000
-    #: ``isMeta`` user messages are system-injected structured notifications (background-task
-    #: completions, forwarded WeChat messages, subagent summaries…), not free-text user
-    #: pastes. Middle-omitting them silently corrupts structured bodies (numbered lists,
-    #: key/value blocks) and — unlike a paste, whose source the agent can re-read — the elided
-    #: span is unrecoverable. So they skip the *soft* trim; genuine overflow is still caught by
-    #: the emergency hard-cap trim.
+    #: System-injected structured user notifications (background-task completions,
+    #: external event digests, subagent summaries…) are not free-text user pastes.
+    #: Middle-omitting them silently corrupts structured bodies (numbered lists,
+    #: key/value blocks) and — unlike a paste, whose source the agent can re-read —
+    #: the elided span is unrecoverable. So messages matching the configured marker
+    #: skip the *soft* trim; genuine overflow is still caught by the emergency
+    #: hard-cap trim.
     user_msg_soft_trim_exempt_meta: bool = True
+    #: Message key whose truthiness marks a user message as exempt from soft-trim
+    #: when ``user_msg_soft_trim_exempt_meta`` is enabled and no custom predicate
+    #: is supplied. Defaults to ``"isMeta"`` for backward compatibility with
+    #: existing callers; products using a different marker (such as ``Session``'s
+    #: default ``"is_system"``) pass it explicitly, and passing ``""`` disables
+    #: key-based exemption.
+    user_soft_trim_exempt_field: str = "isMeta"
+    #: Optional custom predicate deciding soft-trim exemption for a user message
+    #: when ``user_msg_soft_trim_exempt_meta`` is enabled. When set, it takes
+    #: precedence over ``user_soft_trim_exempt_field`` (so exemption is never
+    #: silently widened).
+    user_soft_trim_exempt_predicate: Optional[Callable[[Dict[str, Any]], bool]] = None
     toolcall_args_soft_trim_enabled: bool = True
     toolcall_args_soft_trim_max_chars: int = 4_000
 
@@ -391,10 +404,22 @@ class ProjectionConfig:
     # ── Soft-trim for user text / tool_call arguments ─────────────────
 
     def user_soft_trim_exempt(self, msg: Dict[str, Any]) -> bool:
-        """Whether this user message is exempt from the read-time soft-trim. See
-        ``user_msg_soft_trim_exempt_meta``: ``isMeta`` notifications are exempt so their
-        structured bodies are never middle-omitted."""
-        return bool(self.user_msg_soft_trim_exempt_meta and msg.get("isMeta"))
+        """Whether this user message is exempt from the read-time soft-trim.
+
+        Controlled by ``user_msg_soft_trim_exempt_meta`` (master switch),
+        ``user_soft_trim_exempt_predicate`` (takes precedence when set), and
+        ``user_soft_trim_exempt_field`` (key checked when no predicate is set).
+        """
+        if not self.user_msg_soft_trim_exempt_meta:
+            return False
+        if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— messages come from the caller's persistence layer; at runtime they may not actually be the declared Dict shape
+            return False
+        if self.user_soft_trim_exempt_predicate is not None:
+            return bool(self.user_soft_trim_exempt_predicate(msg))
+        field = (self.user_soft_trim_exempt_field or "").strip() if isinstance(self.user_soft_trim_exempt_field, str) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— defensive against runtime None
+        if not field:
+            return False
+        return bool(msg.get(field))
 
     def trim_user_content(self, content: Any, max_chars: int) -> Any:
         """A str is trimmed directly; a list form only trims text blocks and leaves image

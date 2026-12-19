@@ -31,7 +31,8 @@ a product-layer-defined tag meaning "an executor is online".
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, cast
+import copy
+from typing import Any, Dict, Iterable, List, Mapping, Optional, cast
 
 from .registry import DEFAULT_REGISTRY, ROUTE_EXECUTOR, ToolRegistry
 
@@ -81,12 +82,8 @@ BASIC_TOOLS: List[Dict[str, Any]] = [{'type': 'function',
                'description': 'Execute a shell command on the local executor. Suitable for git clone, installing dependencies, running '
                               'build/test commands. Returns exit_code/stdout/stderr. When calling, output the description field (purpose '
                               'description) first, then command and the other fields, so the UI can stream it. Optionally pass device_id to '
-                              'pick which device runs it. **To run a command inside a conda/venv environment, pass one of '
-                              '`conda_env`/`conda_prefix`/`venv` -- do not write `conda run` / `conda activate` into `command`** -- the '
-                              'server wraps it for you (see the basic tools package docs for how the three are chosen between, '
-                              '`LD_LIBRARY_PATH` injection, etc.). **`tmp/` is exempt from review**: if `cwd` is set to the workspace-relative '
-                              'path `tmp/` or a subpath under `tmp/`, sensitive operations like `rm`, `mv`, etc. are auto-approved without '
-                              'waiting for a user confirmation prompt -- suitable for build-artifact cleanup, temp-file operations, etc. '
+                              'pick which device runs it. When supported by the host/executor, pass one of `conda_env`/`conda_prefix`/`venv` '
+                              'to run inside a Python/conda environment instead of embedding `conda activate` in `command`. '
                               '**Transparent WSL2 execution**: when the executor has the `executor.command.wsl` capability (Windows only, '
                               'with a WSL distro installed), you can pass `use_wsl=true` to send the command into the default WSL2 '
                               'distribution\'s bash instead of native PowerShell; suitable for cases where Linux tools like grep/sed/awk/curl '
@@ -100,9 +97,8 @@ BASIC_TOOLS: List[Dict[str, Any]] = [{'type': 'function',
                               'this machine. timeout_seconds has no effect in background mode. **This tool\'s stdin is closed**: it cannot run '
                               'any program that requires input (interactive prompts, passwords, REPLs, ssh sessions all fail outright or hang '
                               'until timeout), **and it also retains no state across commands** (every call is a fresh process -- the '
-                              'previous command\'s `cd` / `export` / `conda activate` is gone by the next one, so the environment must be set '
-                              'via the conda_env/venv parameters rather than typing activate yourself). For these two needs, use '
-                              '`local_terminal_open` to open a real interactive terminal instead.',
+                              'previous command\'s `cd` / `export` / environment activation is gone by the next one). For interactive '
+                              'sessions or stateful shells, use an interactive terminal tool if the host provides one.',
                'parameters': {'type': 'object',
                               'properties': {'description': {'type': 'string',
                                                              'description': 'An extremely short purpose description of this command (a few words), for UI display, e.g.: list directory, install dependencies, run tests. Prefer outputting this field first. If omitted, the UI displays "Terminal Command".'},
@@ -133,16 +129,11 @@ BASIC_TOOLS: List[Dict[str, Any]] = [{'type': 'function',
                                              'device_id': {'type': 'string',
                                                            'description': 'Optional. Target executor ID (device_id). If omitted, the device bound to the current session is used.'},
                                              'conda_env': {'type': 'string',
-                                                           'description': 'The conda environment **name** (e.g. `torch2`, must be located '
-                                                                          'under conda\'s default envs_dirs). Mutually exclusive with '
-                                                                          'conda_prefix/venv; see the basic tools package docs for usage details.'},
+                                                           'description': 'Optional. Target conda environment name (for example `torch2`). Mutually exclusive with conda_prefix and venv.'},
                                              'conda_prefix': {'type': 'string',
-                                                              'description': 'The **absolute path** to the conda environment directory '
-                                                                             '(use this when the environment isn\'t under the default '
-                                                                             'envs_dirs and can\'t be found by name). Mutually exclusive '
-                                                                             'with conda_env/venv; see the basic tools package docs for usage details.'},
+                                                              'description': 'Optional. Absolute path to the target conda environment directory. Mutually exclusive with conda_env and venv.'},
                                              'venv': {'type': 'string',
-                                                      'description': 'Path to the Python venv directory. Mutually exclusive with conda_env/conda_prefix; see the basic tools package docs for usage details.'}},
+                                                      'description': 'Optional. Path to a Python virtual environment directory. Mutually exclusive with conda_env and conda_prefix.'}},
                               'required': ['command']}}},
  {'type': 'function',
   'function': {'name': 'local_list_files',
@@ -213,18 +204,11 @@ BASIC_TOOLS: List[Dict[str, Any]] = [{'type': 'function',
                               'required': ['query']}}},
  {'type': 'function',
   'function': {'name': 'local_read_file',
-               'description': 'Read local file contents, **including images** -- this tool is the agent\'s entry point for looking at images.\n'
+               'description': 'Read local file contents on the connected executor, including text files and supported image formats.\n'
                               '\n'
-                              '[Text] .md/.py/.json/.txt/.log/source code/config files etc.: returns a content string; large files support offset/limit paging for continued reads.\n'
+                              '[Text] Source code, logs, configs, JSON, Markdown, etc.: returns a content string; large files support offset/limit paging and max_bytes.\n'
                               '\n'
-                              '[Images] .png/.jpg/.jpeg/.gif/.webp: **just call it once, and you\'ll be able to see the image content next turn** (screenshots, photos, diagrams, UI mocks all work).\n'
-                              'Strictly avoid the following wrong moves:\n'
-                              '  ✗ Telling the user "I can\'t view images directly" / "I\'m a text-only model" / "I have no vision tool" -- you **do** have one, this is it;\n'
-                              '  ✗ Asking the user to "post the image in chat" or "upload it to you" -- if they gave you a path, they want you to read it yourself;\n'
-                              '  ✗ Falling back to metadata commands like sips/file/exiftool/identify/`open` as a substitute;\n'
-                              '  ✗ Using local_file_to_attachment_url to return the user a download link as a "response";\n'
-                              '  ✗ Guessing in your thinking that "this tool will probably return binary garbage" -- it won\'t, **just call it first**.\n'
-                              'The server automatically feeds the image visually to the next LLM call after this turn\'s tool_result; at that point just describe/analyze what you see directly.\n'
+                              '[Images] When supported by the host and executor (.png/.jpg/.jpeg/.gif/.webp): call this tool directly to read the image file rather than falling back to metadata commands.\n'
                               '\n'
                               'Parameters: path or file_path (either one, relative to the workspace or absolute).',
                'parameters': {'type': 'object',
@@ -326,12 +310,28 @@ BASIC_TOOL_REQUIRES: Dict[str, List[str]] = {'local_exec_command': ['executor.co
  'local_task_wait': ['executor.task.wait']}
 
 
+def _validated_tool_override(expected_name: str, raw_def: Mapping[str, Any]) -> Dict[str, Any]:
+    """Deep-copy and validate a product-supplied tool schema override."""
+    copied = copy.deepcopy(dict(raw_def))
+    fn_raw: Any = copied.get("function")
+    if not isinstance(fn_raw, dict):
+        raise ValueError(f"tool definition for {expected_name!r} requires a 'function' mapping")
+    fn = cast(Dict[str, Any], fn_raw)
+    actual_name = str(fn.get("name") or "").strip()
+    if actual_name != expected_name:
+        raise ValueError(
+            f"tool definition key {expected_name!r} does not match function.name {actual_name!r}"
+        )
+    return copied
+
+
 def register_on_executor_package(
     registry: Optional[ToolRegistry] = None,
     *,
-    group: Optional[Dict[str, Any]] = None,
-    basic: Optional[Dict[str, Any]] = None,
+    group: Optional[Mapping[str, Any]] = None,
+    basic: Optional[Mapping[str, Any]] = None,
     package_requires: Iterable[str] = ("executor:online",),
+    tool_definitions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> List[str]:
     """Register the group package, the basic package, and the nine tools (all with ``route=ROUTE_EXECUTOR`` + executor capability tags).
 
@@ -339,8 +339,22 @@ def register_on_executor_package(
     if the product layer already registered that path, its copy is kept; otherwise the
     framework's default copy is used. ``package_requires``: the package-level capability
     requirement shared by both packages (the product layer's "an executor is online" tag);
-    pass an empty sequence to leave it unset. Returns the names of the registered tools.
+    pass an empty sequence to leave it unset. ``tool_definitions``: optional per-tool schema
+    overrides keyed by tool name (must be a subset of the nine built-in tool names); supplied
+    definitions are deep-copied and validated against their key while keeping the framework's
+    executor route and capability requirements. Returns the names of the registered tools.
     """
+    known_names = {str(cast(Dict[str, Any], t["function"])["name"]) for t in BASIC_TOOLS}
+    overrides: Dict[str, Dict[str, Any]] = {}
+    if tool_definitions is not None:
+        for override_name, override_def in tool_definitions.items():
+            if override_name not in known_names:
+                raise ValueError(
+                    f"Unknown on_executor basic tool override {override_name!r}; "
+                    f"expected one of {sorted(known_names)}"
+                )
+            overrides[override_name] = _validated_tool_override(override_name, override_def)
+
     reg = registry if registry is not None else DEFAULT_REGISTRY
     _ensure_package(reg, PACKAGE_PATH, group, DEFAULT_GROUP_NAME, DEFAULT_GROUP_DESCRIPTION, DEFAULT_GROUP_PROMPT)
     _ensure_package(reg, BASIC_PATH, basic, DEFAULT_BASIC_NAME, DEFAULT_BASIC_DESCRIPTION, DEFAULT_BASIC_PROMPT)
@@ -352,8 +366,10 @@ def register_on_executor_package(
     for tool_def in BASIC_TOOLS:
         fn = cast(Dict[str, Any], tool_def["function"])
         name = str(fn["name"])
+        effective_def = overrides.get(name) if name in overrides else copy.deepcopy(tool_def)
+        assert effective_def is not None
         reg.register_tool(
-            BASIC_PATH, name, tool_def, None,
+            BASIC_PATH, name, effective_def, None,
             requires=list(BASIC_TOOL_REQUIRES.get(name, [])), route=ROUTE_EXECUTOR,
         )
         names.append(name)
@@ -361,14 +377,14 @@ def register_on_executor_package(
 
 
 def _ensure_package(
-    reg: ToolRegistry, path: str, copy: Optional[Dict[str, Any]],
+    reg: ToolRegistry, path: str, package_copy: Optional[Mapping[str, Any]],
     default_name: str, default_description: str, default_prompt: str,
 ) -> None:
-    if copy is not None:
+    if package_copy is not None:
         reg.register_package(
-            path, name=str(copy.get("name") or default_name),
-            description=str(copy.get("description") or default_description),
-            system_prompt=copy.get("system_prompt"),
+            path, name=str(package_copy.get("name") or default_name),
+            description=str(package_copy.get("description") or default_description),
+            system_prompt=package_copy.get("system_prompt"),
         )
         return
     if path in reg.packages:

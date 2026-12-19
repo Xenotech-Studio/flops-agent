@@ -53,9 +53,18 @@ def digest(value: Any) -> str:
                                     separators=(",", ":")).encode()).hexdigest()
 
 
+_NON_SERIALIZABLE_PROJECTION_FIELDS = frozenset({
+    "sanitize_tool_content",
+    "sanitize_tool_text",
+    "user_soft_trim_exempt_predicate",
+})
+
+
 def parameters(config: ProjectionConfig, policy: CompactionPolicy) -> Dict[str, Any]:
     projection: Dict[str, Any] = {}
     for field in fields(ProjectionConfig):
+        if field.name in _NON_SERIALIZABLE_PROJECTION_FIELDS:
+            continue
         value = getattr(config, field.name)
         if not callable(value):
             projection[field.name] = sorted(cast(frozenset[str], value)) if isinstance(value, frozenset) else value

@@ -433,8 +433,8 @@ def build_realtime_history_seed(
                 else:
                     media_degraded_count += img_count
                     text = (text + "\n" if text else "") + f"[{img_count} image(s) omitted in realtime text replay]"
-            # Respect framework compaction exemption for isMeta / is_system structured user companions.
-            is_exempt = cfg.user_soft_trim_exempt(msg) or bool(msg.get("is_system"))
+            # Respect framework compaction exemption for configured structured user companions.
+            is_exempt = cfg.user_soft_trim_exempt(msg)
             if not is_exempt and cfg.user_msg_soft_trim_enabled and len(text) > cfg.user_latest_msg_min_chars:
                 trimmed = middle_omit_trim(text, cfg.user_latest_msg_min_chars)
                 if trimmed != text:
