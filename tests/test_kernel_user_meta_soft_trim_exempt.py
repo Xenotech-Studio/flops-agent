@@ -186,24 +186,74 @@ def test_realtime_and_normal_paths_consistent_and_stable_compaction_roundtrip():
         assert (normal_users[1]["content"] == body) is expect_sys_exempt
         assert (rt_users[1].text == body) is expect_sys_exempt
 
-    # stable_compaction parameters / frozen_config preserve field and never clobber runtime predicate.
+    # stable_compaction parameters / frozen_config compatibility contract:
+    # 1. Default user_soft_trim_exempt_field == "isMeta" is omitted from persisted parameters
+    #    so v0.3.0 rollback / mixed deployments never hit FrozenConfig.__init__ TypeError.
+    policy = CompactionPolicy()
+    default_state = stable.initial_state(ProjectionConfig(), policy, msgs[:1], None, format_metadata=_fmt)
+    assert "user_soft_trim_exempt_field" not in default_state["parameters"]["projection"]
+    assert "user_soft_trim_exempt_predicate" not in default_state["parameters"]["projection"]
+    # Omitted field in an older/default state must always restore canonical "isMeta", even if
+    # the caller's current runtime config uses a different field such as "is_system".
+    frozen_from_default = stable.frozen_config(
+        ProjectionConfig(user_soft_trim_exempt_field="is_system"),
+        default_state,
+    )
+    assert frozen_from_default.user_soft_trim_exempt_field == "isMeta"
+
+    # 2. Non-default user_soft_trim_exempt_field (e.g. "is_system" or "") MUST be persisted
+    #    explicitly so new semantics are never silently dropped or falsely rollback-compatible,
+    #    and runtime predicates are preserved without being clobbered.
     pred = lambda m: m.get("kind") == "notice"  # noqa: E731
     cfg_st = ProjectionConfig(user_soft_trim_exempt_field="is_system", user_soft_trim_exempt_predicate=pred)
-    policy = CompactionPolicy()
     state = stable.initial_state(cfg_st, policy, msgs[:1], None, format_metadata=_fmt)
     assert state["parameters"]["projection"]["user_soft_trim_exempt_field"] == "is_system"
     assert "user_soft_trim_exempt_predicate" not in state["parameters"]["projection"]
-    frozen = stable.frozen_config(cfg_st, state)
+    frozen = stable.frozen_config(ProjectionConfig(user_soft_trim_exempt_predicate=pred), state)
     assert frozen.user_soft_trim_exempt_field == "is_system"
     assert frozen.user_soft_trim_exempt_predicate is pred
 
-    # Legacy persisted state without user_soft_trim_exempt_field still loads cleanly.
-    legacy_state = dict(state)
-    legacy_params = {"projection": dict(state["parameters"]["projection"]), "compaction": dict(state["parameters"]["compaction"]), "renderer": state["parameters"]["renderer"]}
-    legacy_params["projection"].pop("user_soft_trim_exempt_field", None)
-    legacy_state["parameters"] = legacy_params
-    frozen_legacy = stable.frozen_config(ProjectionConfig(), legacy_state)
-    assert frozen_legacy.user_soft_trim_exempt_field == "isMeta"
+    cfg_empty_field = ProjectionConfig(user_soft_trim_exempt_field="")
+    state_empty = stable.initial_state(cfg_empty_field, policy, msgs[:1], None, format_metadata=_fmt)
+    assert state_empty["parameters"]["projection"]["user_soft_trim_exempt_field"] == ""
+    assert stable.frozen_config(ProjectionConfig(), state_empty).user_soft_trim_exempt_field == ""
+
+    # 3. Already-written online state carrying explicit "user_soft_trim_exempt_field": "isMeta"
+    #    loads cleanly with exact fidelity.
+    explicit_ismeta_state = dict(default_state)
+    explicit_ismeta_state["parameters"] = {
+        "projection": {**default_state["parameters"]["projection"], "user_soft_trim_exempt_field": "isMeta"},
+        "compaction": dict(default_state["parameters"]["compaction"]),
+        "renderer": default_state["parameters"]["renderer"],
+    }
+    assert stable.frozen_config(ProjectionConfig(), explicit_ismeta_state).user_soft_trim_exempt_field == "isMeta"
+
+    # 4. Unknown future projection parameters fail closed with ProjectionFailure (never silently
+    #    swallowed and never leaking raw TypeError).
+    future_state = dict(default_state)
+    future_state["parameters"] = {
+        "projection": {**default_state["parameters"]["projection"], "future_semantic_flag": True},
+        "compaction": dict(default_state["parameters"]["compaction"]),
+        "renderer": default_state["parameters"]["renderer"],
+    }
+    try:
+        stable.frozen_config(ProjectionConfig(), future_state)
+        raise AssertionError("expected ProjectionFailure for unknown future parameter")
+    except stable.ProjectionFailure as exc:
+        assert "unsupported_projection_parameters" in str(exc) and "future_semantic_flag" in str(exc)
+
+    # 5. Malformed persisted projection values also fail closed with ProjectionFailure.
+    malformed_state = dict(default_state)
+    malformed_state["parameters"] = {
+        "projection": {**default_state["parameters"]["projection"], "tool_soft_trim_exempt_names": "not-a-list"},
+        "compaction": dict(default_state["parameters"]["compaction"]),
+        "renderer": default_state["parameters"]["renderer"],
+    }
+    try:
+        stable.frozen_config(ProjectionConfig(), malformed_state)
+        raise AssertionError("expected ProjectionFailure for malformed exempt_names")
+    except stable.ProjectionFailure as exc:
+        assert "invalid_projection_parameters" in str(exc)
 
 
 if __name__ == "__main__":

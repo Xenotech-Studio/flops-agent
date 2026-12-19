@@ -3,10 +3,10 @@
 # Source layout: the importable package lives under ``src/flops_agent``.
 # Install it (including in CI) before importing or testing it:
 #
-#     pip install -e ".[test,providers]"
+#     pip install -e ".[dev]"
 
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -17,11 +17,11 @@ readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.10"
 authors = [{name = "Xenotech Studio"}]
 keywords = ["agent", "llm", "framework", "streaming", "sse"]
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

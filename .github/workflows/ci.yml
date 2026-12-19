@@ -19,7 +19,20 @@ jobs:
         with:
           node-version: "20"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[test,providers]"
+      - run: python -m pip install -e ".[dev]"
+      - name: Verify optional extras (providers + realtime) are installed
+        run: python -c "import httpx, websockets; print('httpx', httpx.__version__, 'websockets', websockets.__version__)"
       - run: npm ci
-      - run: bash scripts/run-tests.sh
+      - name: Run full test suite (requiring zero skipped realtime websocket tests)
+        run: |
+          bash scripts/run-tests.sh
+          python - <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(
+              [sys.executable, "-m", "pytest", "tests/test_realtime_contracts.py", "-ra"],
+              text=True,
+          )
+          print(out)
+          assert "skipped" not in out.lower(), "realtime websocket tests must not be skipped in CI"
+          PY
       - run: bash scripts/run-pyright.sh

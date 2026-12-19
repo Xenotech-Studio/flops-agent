@@ -11,7 +11,7 @@ import json
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, fields, replace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union, cast, overload
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union, cast, overload
 
 from typing_extensions import override
 
@@ -58,6 +58,18 @@ _NON_SERIALIZABLE_PROJECTION_FIELDS = frozenset({
     "sanitize_tool_text",
     "user_soft_trim_exempt_predicate",
 })
+#: Fields whose default matches the v0.3.0 schema-v1 wire contract. Omitting
+#: them when equal to their default keeps serialized ``parameters`` and
+#: ``parameters_sha256`` byte-identical for v0.3.0 rollback / mixed deploys,
+#: while any non-default value is persisted explicitly so new semantics are
+#: never silently dropped or falsely marked v0.3.0-compatible.
+_OMIT_IF_DEFAULT_PROJECTION_FIELDS: Dict[str, Any] = {
+    "user_soft_trim_exempt_field": "isMeta",
+}
+_VALID_SERIALIZED_PROJECTION_FIELDS = frozenset(
+    f.name for f in fields(ProjectionConfig)
+    if f.name not in _NON_SERIALIZABLE_PROJECTION_FIELDS
+)
 
 
 def parameters(config: ProjectionConfig, policy: CompactionPolicy) -> Dict[str, Any]:
@@ -67,6 +79,11 @@ def parameters(config: ProjectionConfig, policy: CompactionPolicy) -> Dict[str, 
             continue
         value = getattr(config, field.name)
         if not callable(value):
+            if (
+                field.name in _OMIT_IF_DEFAULT_PROJECTION_FIELDS
+                and value == _OMIT_IF_DEFAULT_PROJECTION_FIELDS[field.name]
+            ):
+                continue
             projection[field.name] = sorted(cast(frozenset[str], value)) if isinstance(value, frozenset) else value
     return {"projection": projection, "compaction": asdict(policy), "renderer": STRATEGY_VERSION}
 
@@ -462,11 +479,33 @@ class FrozenConfig(ProjectionConfig):
 def frozen_config(config: ProjectionConfig, state: Dict[str, Any]) -> FrozenConfig:
     if state.get("strategy_version") != STRATEGY_VERSION or state.get("schema_version") != 1:
         raise ProjectionFailure("unsupported_context_strategy")
-    saved = cast(Dict[str, Any], state["parameters"])["projection"]
-    kwargs = {field.name: getattr(config, field.name) for field in fields(ProjectionConfig)}
+    params_raw: Any = state.get("parameters")
+    if not isinstance(params_raw, dict):
+        raise ProjectionFailure("unsupported_projection_parameters")
+    saved_raw: Any = cast(Dict[str, Any], params_raw).get("projection")
+    if not isinstance(saved_raw, dict):
+        raise ProjectionFailure("unsupported_projection_parameters")
+    saved = cast(Dict[str, Any], saved_raw)
+    unknown = sorted(k for k in saved if k not in _VALID_SERIALIZED_PROJECTION_FIELDS)
+    if unknown:
+        raise ProjectionFailure(f"unsupported_projection_parameters:{','.join(unknown)}")
+    tiers_raw: Any = state.get("tool_tiers")
+    if tiers_raw is not None and not isinstance(tiers_raw, dict):
+        raise ProjectionFailure("invalid_projection_parameters")
+    kwargs: Dict[str, Any] = {field.name: getattr(config, field.name) for field in fields(ProjectionConfig)}
+    # Restore canonical schema-v1 defaults for omitted backward-compat fields
+    # before overlaying persisted values, so an older/default-omitted state
+    # never silently inherits a mutated runtime default.
+    kwargs.update(_OMIT_IF_DEFAULT_PROJECTION_FIELDS)
     kwargs.update(saved)
-    kwargs["tool_soft_trim_exempt_names"] = frozenset(kwargs["tool_soft_trim_exempt_names"])
-    return FrozenConfig(**kwargs, tiers_by_identity=state["tool_tiers"])
+    exempt_raw = kwargs.get("tool_soft_trim_exempt_names")
+    if isinstance(exempt_raw, (str, bytes)) or not isinstance(exempt_raw, Iterable):
+        raise ProjectionFailure("invalid_projection_parameters")
+    kwargs["tool_soft_trim_exempt_names"] = frozenset(cast(Iterable[str], exempt_raw))
+    try:
+        return FrozenConfig(**kwargs, tiers_by_identity=cast(Optional[Dict[str, str]], tiers_raw))
+    except TypeError as exc:
+        raise ProjectionFailure("invalid_projection_parameters") from exc
 
 
 def trace(state: Dict[str, Any]) -> Dict[str, Any]:

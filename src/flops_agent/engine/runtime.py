@@ -960,6 +960,49 @@ class Runtime:
         session = self.session_class(session_id, owner_id=owner_id)
         await self._clear_session_suspended_async(session, run_id)
 
+    async def clear_session_suspended_if(
+        self,
+        session: Session,
+        predicate: Callable[[Any], bool],
+        *,
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Atomically inspect and conditionally clear the persisted suspended
+        marker inside the session's serialized, cancel-shielded I/O lane.
+
+        Loads the latest persisted value of ``session.suspended_field`` (or
+        falls back to ``session.meta`` when no database is attached), evaluates
+        ``predicate(stored)``, and clears both ``session.meta`` and persisted
+        metadata when it returns True. Returns whether the marker matched and
+        was cleared.
+        """
+        database = self.database
+        lock = self._database_lock(session)
+        async with lock:
+            stored: Any = None
+            if database is not None:
+                meta_now = await _to_thread_shielded(
+                    database.load_meta, session.session_id, owner_id=session.owner_id, keys=keys
+                ) or {}
+                stored = meta_now.get(session.suspended_field)
+            elif session.meta is not None:  # pyright: ignore[reportUnnecessaryComparison]
+                stored = session.meta.get(session.suspended_field)
+            if not predicate(stored):
+                return False
+            if session.meta is not None:  # pyright: ignore[reportUnnecessaryComparison]
+                session.meta.pop(session.suspended_field, None)
+            if database is not None:
+                patch_fn = getattr(database, "patch_meta", None)
+                if patch_fn is not None:
+                    await _to_thread_shielded(
+                        patch_fn,
+                        session.session_id,
+                        {session.suspended_field: None},
+                        owner_id=session.owner_id,
+                        keys=keys,
+                    )
+            return True
+
     # ── Out-of-turn input delivery ───────────────────────────────────────────
 
     def deliver(self, session_id: str, message: Dict[str, Any], *, when: str = "turn") -> None:

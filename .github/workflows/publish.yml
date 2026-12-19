@@ -17,8 +17,66 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install --upgrade pip build
-      - run: python -m build
-      - run: python -m pip install --upgrade twine
-      - run: python -m twine check dist/*
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: python -m pip install --upgrade pip build twine
+      - run: python -m pip install -e ".[dev]"
+      - run: npm ci
+      - name: Verify tag matches package __version__
+        run: |
+          python - <<'PY'
+          import os, flops_agent
+          version = flops_agent.__version__
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          print(f"package version={version!r}, ref_type={ref_type!r}, ref_name={ref_name!r}")
+          if ref_type == "tag":
+              expected = f"v{version}"
+              assert ref_name == expected, f"Tag {ref_name!r} does not match __version__ {expected!r}"
+          PY
+      - name: Run full test suite (including realtime websockets) and pyright
+        run: |
+          python -c "import httpx, websockets"
+          bash scripts/run-tests.sh
+          python - <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(
+              [sys.executable, "-m", "pytest", "tests/test_realtime_contracts.py", "-ra"],
+              text=True,
+          )
+          assert "skipped" not in out.lower(), "realtime websocket tests must not be skipped before publish"
+          PY
+          bash scripts/run-pyright.sh
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist build
+          python -m build
+      - name: Check distribution metadata with twine
+        run: python -m twine check --strict dist/*
+      - name: Smoke-test built wheel and sdist in isolated virtualenvs
+        run: |
+          python - <<'PY'
+          import glob, os, subprocess, sys, tempfile, venv
+          version = subprocess.check_output(
+              [sys.executable, "-c", "import flops_agent; print(flops_agent.__version__)"],
+              text=True,
+          ).strip()
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          for label, artifact in (("wheel", wheels[0]), ("sdist", sdists[0])):
+              with tempfile.TemporaryDirectory() as td:
+                  vdir = os.path.join(td, f"venv-{label}")
+                  venv.create(vdir, with_pip=True)
+                  vpy = os.path.join(vdir, "bin", "python")
+                  subprocess.check_call([vpy, "-m", "pip", "install", "--quiet", f"{artifact}[realtime,providers]"])
+                  out = subprocess.check_output(
+                      [vpy, "-c", "import flops_agent, httpx, websockets; print(flops_agent.__version__, flops_agent.__file__)"],
+                      cwd=td,
+                      text=True,
+                  ).strip()
+                  print(f"[{label}] {out}")
+                  assert out.startswith(f"{version} "), out
+          PY
       - uses: pypa/gh-action-pypi-publish@release/v1

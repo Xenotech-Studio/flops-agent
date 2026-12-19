@@ -99,7 +99,7 @@ Add `/docs/connect-model`, `/docs/context-window`, `/docs/customize-runner`, `/d
 
 The manifest drives section and chapter order: docs-sections.json contains only learn/reference; array order in docs-sources.json determines chapter and page order, group names the chapter, and overview selects the tab destination. Each page exports consistent source, section, and canonical metadata. The build no longer substitutes README.
 
-Check the introduction's definition, capabilities, boundaries, and starting points; check each task or reference page's promise, prerequisites, result, and next step. Run the offline example and new complete Python examples, and verify source evidence. Scan public content for private addresses, credential paths, deployment details, and internal plans. Verify every page, deep refresh, raw MIME type, manifest consistency, and old URL. Recheck themes, the six-size type scale, header alignment, bleed, transitions, and narrow layouts. The IA implementation evidence is in /home/ubuntu/tmp/fw-ia/; English-language verification is in /home/ubuntu/tmp/fw-en/.
+Check the introduction's definition, capabilities, boundaries, and starting points; check each task or reference page's promise, prerequisites, result, and next step. Run the offline example and new complete Python examples, and verify source evidence. Scan public content for private addresses, credential paths, deployment details, and internal plans. Verify every page, deep refresh, raw MIME type, manifest consistency, and old URL. Recheck themes, the six-size type scale, header alignment, bleed, transitions, and narrow layouts. The IA implementation and English-language verification evidence are archived in internal release review records.
 
 ## Implementation record
 
@@ -111,4 +111,4 @@ Verified and corrected: Runtime.deliver uses when; minimal function schemas infe
 
 Each page includes source evidence. The two-turn example, tool loop, and allow/deny gate passed against v0.2.0 source. Existing sample and runtime tests passed 34 cases; Markdown and Unreleased filtering passed 6 tests. Requests using real provider credentials, product-owned persistent backends, and remote execution environments were outside that executable scope. The docs state their prerequisites rather than presenting them as validated deployments.
 
-No page was left half-written, and no unchanged old course was passed off as a completed new page. Keeping CHANGELOG preserves historical facts. Original public checks, screenshots, and transition samples are in /home/ubuntu/tmp/fw-ia/; the English correction has its own evidence directory above.
+No page was left half-written, and no unchanged old course was passed off as a completed new page. Keeping CHANGELOG preserves historical facts. Original public checks, screenshots, and transition samples are archived alongside the English verification records.

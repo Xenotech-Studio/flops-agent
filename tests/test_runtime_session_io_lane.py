@@ -323,3 +323,53 @@ def test_runtime_reusable_across_repeated_event_loops() -> None:
     asyncio.run(contend("b"))
     meta = db.load_meta("s_reloop", owner_id="u1") or {}
     assert meta == {"k1_a": 1, "k2_a": 2, "k1_b": 1, "k2_b": 2}
+
+
+def test_clear_session_suspended_if_is_atomic_cancel_shielded_and_serialized() -> None:
+    async def go() -> None:
+        db = InstrumentedDatabase()
+        rt = Runtime(database=db)
+        session = Session("s_cas", owner_id="u1")
+        await rt.mark_session_suspended_async(session, {"kind": "review", "review_id": "rev_1"})
+
+        # Non-matching predicate leaves both memory and database untouched.
+        assert await rt.clear_session_suspended_if(
+            session, lambda m: isinstance(m, dict) and m.get("review_id") == "rev_other"
+        ) is False
+        assert session.meta.get(session.suspended_field, {}).get("review_id") == "rev_1"
+        assert (db.load_meta("s_cas", owner_id="u1") or {}).get(session.suspended_field, {}).get("review_id") == "rev_1"
+
+        # Matching clear cancelled mid-write must wait for the worker thread before
+        # a concurrent marker write enters the session lane (no overlap / reorder).
+        entered = threading.Event()
+        release = threading.Event()
+        db.block_patch_once = (entered, release)
+
+        clear_task = asyncio.create_task(
+            rt.clear_session_suspended_if(
+                session, lambda m: isinstance(m, dict) and m.get("review_id") == "rev_1"
+            )
+        )
+        assert await asyncio.to_thread(entered.wait, 3.0)
+
+        # Start a concurrent re-mark for a newer review while the clear is mid-flight,
+        # and repeatedly cancel the clear task.
+        remark_task = asyncio.create_task(
+            rt.mark_session_suspended_async(session, {"kind": "review", "review_id": "rev_2"})
+        )
+        for _ in range(3):
+            clear_task.cancel()
+            await asyncio.sleep(0.01)
+        assert not clear_task.done()
+        assert not remark_task.done(), "concurrent marker write must wait for cancelled clear's thread"
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(clear_task, 3.0)
+        await asyncio.wait_for(remark_task, 3.0)
+
+        assert db.max_concurrent_by_session[("u1", "s_cas")] == 1
+        final_marker = (db.load_meta("s_cas", owner_id="u1") or {}).get(session.suspended_field)
+        assert isinstance(final_marker, dict) and final_marker.get("review_id") == "rev_2"
+
+    asyncio.run(go())
