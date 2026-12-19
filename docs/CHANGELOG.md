@@ -7,7 +7,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-19
+## [0.4.0] - 2026-12-19
 
 ### Added
 
@@ -21,9 +21,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `"isMeta"` for backward compatibility) and optional
   `ProjectionConfig.user_soft_trim_exempt_predicate` for user soft-trim
   exemption during compaction and realtime history seeding.
-- Public `Runtime.patch_session_meta(session, patch, *, keys=None)` to run
-  surgical metadata updates off-loop inside the same per-session serialized I/O
-  lane as history and lifecycle marker writes.
+- Public `Runtime.patch_session_meta(session, patch, *, keys=None)` and
+  `Runtime.clear_session_suspended_if(session, predicate, *, keys=None)` to run
+  surgical metadata updates and conditional suspend-marker clears off-loop
+  inside the same per-session serialized, cancel-shielded I/O lane as history
+  and lifecycle marker writes.
 
 ### Changed
 
@@ -34,9 +36,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Unified realtime history seeding (`build_realtime_history_seed`) with normal
   compaction projection so both obey `ProjectionConfig.user_soft_trim_exempt`
   without implicitly equating `is_system` with `isMeta`.
+- Updated `pyproject.toml` to PEP 639 SPDX license metadata (`license = "MIT"`,
+  `license-files = ["LICENSE"]`), enabled the `realtime` extra in CI and
+  release verification, and added release-tag, test, typecheck, and isolated
+  artifact smoke gates to the PyPI publish workflow.
 
 ### Fixed
 
+- Preserved `0.3.0` rollback and mixed-deployment compatibility in
+  `stable_compaction`: `parameters()` omits `user_soft_trim_exempt_field` when
+  equal to the `0.3.0` default `"isMeta"` (keeping `parameters_sha256`
+  identical) while persisting any non-default value explicitly, and
+  `frozen_config()` fails closed with `ProjectionFailure` on unknown or
+  malformed projection parameters instead of raising raw `TypeError` or
+  silently discarding unknown semantics.
 - Shielded worker-thread database calls inside `Runtime`'s per-session I/O lane
   against mid-write task cancellation so an in-flight thread always completes
   before releasing the session lock and propagating `CancelledError`, preventing
@@ -142,8 +155,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Corrected lifecycle, stream-retry, compaction, crypto, and persistence edge
   cases discovered while stabilizing the public API.
 
-[Unreleased]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.3.1...HEAD
-[0.3.1]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.3.0...v0.3.1
+[Unreleased]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Xenotech-Studio/flops-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Xenotech-Studio/flops-agent/releases/tag/v0.2.0
 ## Continue reading
