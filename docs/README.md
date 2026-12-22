@@ -40,7 +40,7 @@ If you want to jump directly to:
 - [Control model input in long conversations](context-window.md) — Configure history projection and summaries.
 - [Add tools to an agent](07-extending.md) — Register business functions and verify their results.
 - [Implement product policy at the right extension point](customize-runner.md) — Choose policy hooks such as tool gates.
-- [Realtime Model Sessions](realtime-models.md) — Bidirectional realtime multimodal models (Python `>= 0.4.0` only; not yet in JS/TS or Rust).
+- [Realtime Model Sessions](realtime-models.md) — Bidirectional realtime multimodal models (Python PyPI `0.4.0`; JS/TS & Rust local source).
 - [Integrate the example into a product](08-worked-example.md) — Complete the request path and check the integration.
 
 ### Details: responsibilities

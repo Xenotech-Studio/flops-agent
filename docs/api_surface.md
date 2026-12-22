@@ -6,7 +6,7 @@
 
 This is a task-oriented index of the public integration contract across Python `flops-agent` v0.4.0 (authoritative, PyPI), JavaScript / TypeScript `flops_agent_js` v0.3.0 (npm, with local v0.4.0 kernel parity updates), and Rust `flops_agent_rust` v0.3.0 (local source; not yet published on crates.io). Prefer top-level public imports (`flops_agent`, `flops_agent_js`, `flops_agent_rust`); each runtime's export list is authoritative for its exact surface.
 
-Language-level adaptations: Python keyword-only arguments map to trailing options objects in JS/TS and explicit parameters / `RuntimeBuilder` in Rust; Python `Runner` subclassing maps to `Runner` subclassing in JS/TS and `RunnerHooks` trait composition in Rust; Python `Error` event maps to `Error` in JS/TS (commonly aliased `ErrorEvent`) and `ErrorEvent` / `AgentEvent::Error` in Rust. Python v0.4.0's `flops_agent.realtime` multimodal subsystem ([Realtime Model Sessions](realtime-models.md)) is currently Python-only (not yet implemented in JS/TS or Rust).
+Language-level adaptations: Python keyword-only arguments map to trailing options objects in JS/TS and explicit parameters / `RuntimeBuilder` in Rust; Python `Runner` subclassing maps to `Runner` subclassing in JS/TS and `RunnerHooks` trait composition in Rust; Python `Error` event maps to `Error` in JS/TS (commonly aliased `ErrorEvent`) and `ErrorEvent` / `AgentEvent::Error` in Rust. Python v0.4.0's `flops_agent.realtime` multimodal subsystem ([Realtime Model Sessions](realtime-models.md)) is available across Python (PyPI `0.4.0`), JS/TS (`flops_agent_js` local source, not yet in npm `0.3.0`), and Rust (`flops_agent_rust` local source, not yet published on crates.io).
 
 ## Runtime and session operations
 
