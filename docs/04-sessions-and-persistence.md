@@ -18,6 +18,10 @@ Saving a Session does not mean a browser can replay every streaming frame from a
 
 The [basic example](02-core-concepts.md) uses InMemoryDatabase and already demonstrates reloading the same id in one process. Keep that flow when integrating your product:
 
+<!-- lang-tabs -->
+<details open>
+<summary>Python</summary>
+
 ```python
 from flops_agent import Runtime, Query
 
@@ -29,7 +33,49 @@ async for delivery in run.subscribe():
     consume(delivery)  # Your response or rendering logic
 ```
 
-The default Runner persists history at execution boundaries; normal requests do not need another whole-Session save. Call `await runtime.save_session(session)` when product code edits a conversation outside the framework. For an edit in the middle of history, use the precise replacement interface rather than expecting a whole-session save to discover arbitrary changes.
+</details>
+<details>
+<summary>JavaScript / TypeScript</summary>
+
+```js
+import { Query, Runtime } from "flops_agent_js";
+
+const runtime = new Runtime({ llm: client, database, run_store });
+// Your product assembles client, database, and run_store at startup.
+const session = await runtime.load_session(session_id, { owner_id: authenticated_owner_id });
+const run = runtime.start(session, Query.text("Continue the previous question."));
+for await (const delivery of run.subscribe()) {
+  consume(delivery); // Your response or rendering logic
+}
+```
+
+</details>
+<details>
+<summary>Rust</summary>
+
+```rust
+use futures::StreamExt;
+use flops_agent_rust::{Query, Runtime};
+
+let runtime = Runtime::builder()
+    .llm(client)
+    .database(database)
+    .run_store(run_store)
+    .build();
+let session = runtime
+    .load_session(session_id, authenticated_owner_id, None, true)
+    .await?.unwrap();
+let run = runtime.start(session, Some(Query::text("Continue the previous question.")), None, None, None)?;
+let mut sub = run.subscribe(0).await;
+while let Some(delivery) = sub.next().await {
+    consume(delivery); // Your response or rendering logic
+}
+```
+
+</details>
+<!-- /lang-tabs -->
+
+The default Runner persists history at execution boundaries; normal requests do not need another whole-Session save. Call `runtime.save_session(session)` when product code edits a conversation outside the framework, or `runtime.patch_session_meta(session, patch)` for surgical metadata updates in the same serialized session I/O lane. For an edit in the middle of history, use the precise replacement interface rather than expecting a whole-session save to discover arbitrary changes.
 
 ## Replace memory with persistent storage
 
@@ -37,7 +83,7 @@ InMemoryDatabase and InMemoryRunStore are reference implementations whose data d
 
 Database requires granular operations for metadata reads, ranged message reads, counts, append, truncation, replacement, metadata patches, and session creation. RunStore manages creation, log append, ranged replay, and terminal state. Cross-process stops and recovery require additional capabilities. Consult the [API contract](api_surface.md) for the methods.
 
-Both protocols use synchronous methods. Asynchronous framework paths offload storage calls to worker threads, so backends must support those calls. The framework's per-session lock is not a cross-process database transaction; the backend must still provide appropriate concurrency and consistency. owner_id is a data-addressing parameter, not a substitute for authentication.
+In Python and Rust, both protocols use synchronous methods offloaded to worker/blocking threads inside a per-session serialized, cancel-shielded I/O lane; in JavaScript / TypeScript, `Runtime`'s async methods accept both synchronous and Promise-returning `Database` / `RunStore` implementations under the same per-session lock. The framework's per-session lock is not a cross-process database transaction; the backend must still provide appropriate concurrency and consistency. owner_id is a data-addressing parameter, not a substitute for authentication.
 
 Backends with independent message writers may implement the optional
 `synchronize_session(session, *, keys=None) -> int` method. `sync_session` delegates

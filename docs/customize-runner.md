@@ -15,7 +15,11 @@
 
 ## Try it: add a tool gate
 
-Add this class to the previous article's example and change the Runtime constructor to `Runtime(llm=llm, tools=[get_weather], runner=WeatherOnlyRunner)`:
+Add this gate to the previous article's example and wire it into `Runtime` (via `runner=WeatherOnlyRunner` in Python/JS or `.runner_hooks_factory(...)` in Rust):
+
+<!-- lang-tabs -->
+<details open>
+<summary>Python</summary>
 
 ```python
 from flops_agent import Runner, ToolGate
@@ -26,6 +30,53 @@ class WeatherOnlyRunner(Runner):
             return ToolGate.deny({"error": "This assistant only permits sample weather queries"})
         return ToolGate.proceed()
 ```
+
+</details>
+<details>
+<summary>JavaScript / TypeScript</summary>
+
+```js
+import { Runner, ToolGate } from "flops_agent_js";
+
+class WeatherOnlyRunner extends Runner {
+  async before_tool(call) {
+    if (call.function.name !== "get_weather") {
+      return ToolGate.deny({ error: "This assistant only permits sample weather queries" });
+    }
+    return ToolGate.proceed();
+  }
+}
+```
+
+</details>
+<details>
+<summary>Rust</summary>
+
+```rust
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use flops_agent_rust::{RunnerHooks, Session, ToolCall, ToolGate};
+
+struct WeatherOnlyHooks;
+
+#[async_trait]
+impl RunnerHooks for WeatherOnlyHooks {
+    async fn before_tool(
+        &self,
+        call: &ToolCall,
+        _session: &Session,
+        _context: Option<&Value>,
+    ) -> ToolGate {
+        if call.function.name != "get_weather" {
+            return ToolGate::deny(json!({"error": "This assistant only permits sample weather queries"}));
+        }
+        ToolGate::proceed()
+    }
+}
+```
+
+</details>
+<!-- /lang-tabs -->
 
 `deny()` skips execution but returns the refusal to the model, which can end the task or choose another approach. This example demonstrates the policy boundary, not a complete security system. Your product still implements user permissions, argument validation, and external-resource authorization.
 

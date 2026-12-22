@@ -20,7 +20,7 @@ The Runner behind the Run adds the user input to the conversation and builds a m
 
 When a tool is needed, Runner dispatches it, writes the result back to the conversation, and passes it to the model for further processing. One user question can therefore involve several model calls before the response is complete. If an Agent is connected, it can also supply identity, instructions, and memory; a first integration can use the default Runner without configuring an Agent.
 
-Register tools through `tools` and replace the demo with your own business functions, as shown in [Give your agent a tool](07-extending.md); calls are handled by `executor`, which can remain a local executor or become a product-supplied remote adapter to suit deployment. When product policy needs to change the loop, configure a Runner subclass through `runner`, as described in [Put product policy at the right extension point](customize-runner.md).
+Register tools through `tools` (or `ToolRegistry` in Rust) and replace the demo with your own business functions, as shown in [Give your agent a tool](07-extending.md); calls are handled by `executor`, which can remain a local executor or become a product-supplied remote adapter to suit deployment. When product policy needs to change the loop, configure a Runner subclass through `runner` (or a `RunnerHooks` factory in Rust), as described in [Put product policy at the right extension point](customize-runner.md).
 
 For long-term memory, connect the optional `memory` on Agent to recall relevant content for model requests and schedule maintenance after normal completion; the product implements recall, maintenance, and storage, as described in [Connect long-term memory](long-term-memory.md).
 
@@ -38,7 +38,13 @@ When the user asks another question, the product reloads the Session with the sa
 
 ## Try it: two turns in one conversation
 
-Save the following as `two_turns.py` at the repository root and run `python two_turns.py` in your existing virtual environment. The example uses the repository’s deterministic model to record a name and then send a second input in the same conversation.
+Run the example below in your chosen SDK environment. It uses a deterministic offline model to record a name and then send a second input in the same conversation.
+
+<!-- lang-tabs -->
+<details open>
+<summary>Python</summary>
+
+Save as `two_turns.py` at the repository root and run `python two_turns.py` in your virtual environment.
 
 ```python
 import asyncio
@@ -64,6 +70,91 @@ async def main():
 
 asyncio.run(main())
 ```
+
+</details>
+<details>
+<summary>JavaScript / TypeScript</summary>
+
+Save as `two_turns.mjs` and run `node two_turns.mjs`.
+
+```js
+import { InMemoryDatabase, Query, Runtime, TextStreamChunk } from "flops_agent_js";
+
+const replies = ["I have recorded your name.", "Hello, Ming."];
+let turn = 0;
+const llm = {
+  async acompletion() {
+    const text = replies[turn++] ?? "";
+    async function* stream() { yield new TextStreamChunk({ text }); }
+    return stream();
+  },
+};
+
+const runtime = new Runtime({ llm, database: new InMemoryDatabase() });
+for (const text of ["My name is Ming", "Please use my name"]) {
+  const session = await runtime.load_session("demo", { owner_id: "local-user" });
+  const run = runtime.start(session, Query.text(text));
+  for await (const delivery of run.subscribe()) {
+    console.log(delivery.event);
+  }
+  console.log("Status:", await run.wait());
+}
+const session = await runtime.load_session("demo", { owner_id: "local-user" });
+console.log("History roles:", session.messages.map((m) => m.role));
+```
+
+</details>
+<details>
+<summary>Rust</summary>
+
+```rust
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+use async_trait::async_trait;
+use futures::{stream, StreamExt};
+use serde_json::{Map, Value};
+use flops_agent_rust::{
+    ChunkStream, InMemoryDatabase, LLMStreamClient, LlmError,
+    Query, Runtime, StreamChunk, TextStreamChunk,
+};
+
+struct ScriptedLLM { replies: Vec<&'static str>, turn: AtomicUsize }
+
+#[async_trait]
+impl LLMStreamClient for ScriptedLLM {
+    async fn acompletion(&self, _req: Map<String, Value>) -> Result<ChunkStream, LlmError> {
+        let idx = self.turn.fetch_add(1, Ordering::SeqCst);
+        let text = self.replies.get(idx).copied().unwrap_or("").to_string();
+        Ok(Box::pin(stream::iter(vec![Ok(StreamChunk::Text(TextStreamChunk { text }))])))
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let llm = Arc::new(ScriptedLLM {
+        replies: vec!["I have recorded your name.", "Hello, Ming."],
+        turn: AtomicUsize::new(0),
+    });
+    let runtime = Runtime::builder()
+        .llm(llm)
+        .database(Arc::new(InMemoryDatabase::new()))
+        .build();
+    for text in ["My name is Ming", "Please use my name"] {
+        let session = runtime.load_session("demo", "local-user", None, true).await.unwrap().unwrap();
+        let run = runtime.start(session, Some(Query::text(text)), None, None, None).unwrap();
+        let mut sub = run.subscribe(0).await;
+        while let Some(delivery) = sub.next().await {
+            println!("{:?}", delivery.event);
+        }
+        println!("Status: {}", run.wait().await.as_str());
+    }
+    let session = runtime.load_session("demo", "local-user", None, true).await.unwrap().unwrap();
+    let roles: Vec<_> = session.messages.iter().filter_map(|m| m.get("role")).collect();
+    println!("History roles: {:?}", roles);
+}
+```
+
+</details>
+<!-- /lang-tabs -->
 
 Both runs should end in `done`. The final history roles should contain two pairs of `user` and `assistant`, corresponding to the two inputs and responses.
 

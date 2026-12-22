@@ -6,7 +6,13 @@
 
 ## Try it
 
-Save this as `tool_check.py` at the repository root and run `python tool_check.py`. A scripted model separates the question of whether a model chooses to call a tool from whether the tool is wired correctly.
+Run the example for your SDK. A scripted model separates the question of whether a model chooses to call a tool from whether the tool is wired correctly.
+
+<!-- lang-tabs -->
+<details open>
+<summary>Python</summary>
+
+Save as `tool_check.py` at the repository root and run `python tool_check.py`.
 
 ```python
 import asyncio
@@ -36,13 +42,139 @@ async def main():
 asyncio.run(main())
 ```
 
+</details>
+<details>
+<summary>JavaScript / TypeScript</summary>
+
+Save as `tool_check.mjs` and run `node tool_check.mjs`.
+
+```js
+import {
+  Query, Runtime, Session, TextStreamChunk,
+  ToolCallStreamChunk, ToolResult,
+} from "flops_agent_js";
+
+async function get_weather({ city }) {
+  return { city, forecast: "sunny" };
+}
+
+let step = 0;
+const llm = {
+  async acompletion() {
+    step += 1;
+    async function* stream() {
+      if (step === 1) {
+        yield new ToolCallStreamChunk({
+          index: 0, id: "weather-1", name: "get_weather",
+          arguments_delta: '{"city": "London"}',
+        });
+      } else {
+        yield new TextStreamChunk({ text: "The sample weather is sunny." });
+      }
+    }
+    return stream();
+  },
+};
+
+const runtime = new Runtime({ llm, tools: [get_weather] });
+const session = new Session("tool-demo");
+const run = runtime.start(session, Query.text("What is the weather in London?"));
+for await (const delivery of run.subscribe()) {
+  if (delivery.event instanceof ToolResult) {
+    console.log("Tool result:", delivery.event.result);
+  }
+}
+console.log("History roles:", session.messages.map((m) => m.role));
+```
+
+</details>
+<details>
+<summary>Rust</summary>
+
+```rust
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+use async_trait::async_trait;
+use futures::{stream, StreamExt};
+use serde_json::{json, Map, Value};
+use flops_agent_rust::{
+    AgentEvent, ChunkStream, InMemoryDatabase, LLMStreamClient, LlmError,
+    Query, Runtime, StreamChunk, TextStreamChunk, ToolCallStreamChunk,
+    ToolContext, ToolRegistry,
+};
+
+struct ScriptedToolLLM(AtomicUsize);
+
+#[async_trait]
+impl LLMStreamClient for ScriptedToolLLM {
+    async fn acompletion(&self, _req: Map<String, Value>) -> Result<ChunkStream, LlmError> {
+        let step = self.0.fetch_add(1, Ordering::SeqCst);
+        let chunk = if step == 0 {
+            StreamChunk::ToolCall(ToolCallStreamChunk {
+                index: 0, id: Some("weather-1".into()), name: Some("get_weather".into()),
+                arguments_delta: Some("{\"city\": \"London\"}".into()),
+            })
+        } else {
+            StreamChunk::Text(TextStreamChunk { text: "The sample weather is sunny.".into() })
+        };
+        Ok(Box::pin(stream::iter(vec![Ok(chunk)])))
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_tool(
+        "/tools",
+        "get_weather",
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Return sample weather.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }
+            }
+        }),
+        Some(Arc::new(|args: Map<String, Value>, _ctx: ToolContext| {
+            Box::pin(async move {
+                let city = args.get("city").and_then(Value::as_str).unwrap_or("");
+                json!({"city": city, "forecast": "sunny"})
+            })
+        })),
+        None, None, None,
+    );
+    let runtime = Runtime::builder()
+        .llm(Arc::new(ScriptedToolLLM(AtomicUsize::new(0))))
+        .registry(registry)
+        .database(Arc::new(InMemoryDatabase::new()))
+        .build();
+    let session = runtime.load_session("tool-demo", "", None, true).await.unwrap().unwrap();
+    let run = runtime.start(session, Some(Query::text("What is the weather in London?")), None, None, None).unwrap();
+    let mut sub = run.subscribe(0).await;
+    while let Some(delivery) = sub.next().await {
+        if let AgentEvent::ToolResult(ev) = delivery.event {
+            println!("Tool result: {}", ev.result);
+        }
+    }
+    let saved = runtime.load_session("tool-demo", "", None, true).await.unwrap().unwrap();
+    let roles: Vec<_> = saved.messages.iter().filter_map(|m| m.get("role")).collect();
+    println!("History roles: {:?}", roles);
+}
+```
+
+</details>
+<!-- /lang-tabs -->
+
 ## Check the result
 
 You should see a result containing city and forecast, and history roles `user -> assistant -> tool -> assistant`. This verifies registration, dispatch, and history writeback. The scripted final sentence does not prove that a model understands arbitrary tool results. After switching to a real model, separately verify that it can choose the tool and use its result.
 
 ## Define the argument boundary
 
-Ordinary function schemas are derived from the signature, but the current minimal implementation declares parameters as strings. **It does not fully infer Python type annotations.** For numbers, enums, nested objects, or stricter constraints, pass `{"schema": schema, "fn": handler}` with an explicit OpenAI-style tool description.
+In Python and JavaScript / TypeScript, ordinary function schemas are derived from the signature, but the current minimal implementation declares parameters as strings. **It does not fully infer type annotations.** For numbers, enums, nested objects, or stricter constraints, pass `{"schema": schema, "fn": handler}` with an explicit OpenAI-style tool description. In Rust, tools always register an explicit JSON schema on `ToolRegistry`.
 
 A schema alone does not implement a tool. You also need a handler or executor route. Validate model-generated arguments inside your business handler; a schema does not replace user permissions or business authorization.
 

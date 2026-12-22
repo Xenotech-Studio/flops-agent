@@ -29,6 +29,10 @@ The following distinguishes framework defaults from Flops product practices; the
 
 This sketch uses the product convention of isolation by owner and bound agent, with explicitly injected read and maintenance functions. It is a structural illustration, not a complete runnable app; the product implements `read_context` and `maintain`, which are not framework APIs. The request entry point must set and validate `bound_agent_id` and access permissions; this meta field is not required by the framework.
 
+<!-- lang-tabs -->
+<details open>
+<summary>Python</summary>
+
 ```python
 from copy import deepcopy
 from flops_agent import Agent
@@ -65,6 +69,93 @@ class ProductMemory:
 # Product supplies read_context / maintain; the entry point validates bound_agent_id.
 # agent = Agent(memory=ProductMemory(read_context, maintain))
 ```
+
+</details>
+<details>
+<summary>JavaScript / TypeScript</summary>
+
+```js
+import { Agent } from "flops_agent_js";
+
+class ProductMemory {
+  constructor(read_context, maintain, { enabled = true } = {}) {
+    this.read_context = read_context;
+    this.maintain = maintain;
+    this.enabled = enabled;
+  }
+
+  async recall(session, { query = null } = {}) {
+    if (!session) return "";
+    const agent_id = session.meta["bound_agent_id"];
+    if (!agent_id) return "";
+    // Product function returns system context; query may filter relevance.
+    return await this.read_context(session.owner_id, agent_id, { query });
+  }
+
+  async remember(session) {
+    const agent_id = session.meta["bound_agent_id"];
+    if (!this.enabled || !agent_id) return;
+    const messages = structuredClone(
+      session.messages.filter((m) => m.role === "user" || m.role === "assistant"),
+    );
+    if (messages.length > 0) {
+      // Already in a framework task; the product may skip unchanged data.
+      await this.maintain(session.owner_id, agent_id, messages);
+    }
+  }
+}
+
+// Product supplies read_context / maintain; the entry point validates bound_agent_id.
+// const agent = new Agent({ memory: new ProductMemory(read_context, maintain) });
+```
+
+</details>
+<details>
+<summary>Rust</summary>
+
+```rust
+use std::sync::Arc;
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+use flops_agent_rust::{Agent, Memory, Query, Session};
+
+struct ProductMemory {
+    enabled: bool,
+    // Inject your product's storage/recall handle here.
+}
+
+#[async_trait]
+impl Memory for ProductMemory {
+    async fn recall(&self, session: Option<&Session>, query: Option<&Query>) -> Result<String, String> {
+        let Some(sess) = session else { return Ok(String::new()); };
+        let Some(agent_id) = sess.meta.get("bound_agent_id").and_then(Value::as_str) else {
+            return Ok(String::new());
+        };
+        read_context(&sess.owner_id, agent_id, query).await
+    }
+
+    async fn remember(&self, session: Session) -> Result<(), String> {
+        let Some(agent_id) = session.meta.get("bound_agent_id").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if !self.enabled { return Ok(()); }
+        let messages: Vec<Map<String, Value>> = session.messages.iter()
+            .filter(|m| matches!(m.get("role").and_then(Value::as_str), Some("user" | "assistant")))
+            .cloned()
+            .collect();
+        if !messages.is_empty() {
+            maintain(&session.owner_id, agent_id, messages).await?;
+        }
+        Ok(())
+    }
+}
+
+// let mut agent = Agent::default();
+// agent.memory = Some(Arc::new(ProductMemory { enabled: true }));
+```
+
+</details>
+<!-- /lang-tabs -->
 
 `read_context` should quickly return a string for the system section; the product decides how to degrade when storage is unavailable. `maintain` decides distillation, deduplication, writes, and skips; `enabled=False` disables maintenance while allowing reads. The sketch supplies neither pretend storage nor a distiller, and adds no completion signal outside the protocol.
 

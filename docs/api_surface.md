@@ -4,7 +4,9 @@
 
 **Prerequisites:** Understanding [Session, Query, and Run](02-core-concepts.md) is recommended, but this page also supports direct lookup. **Outcome:** Choose the right public entry point and follow the code references to verify exact signatures.
 
-This is a task-oriented index of the basic v0.2.0 integration contract, not a stability promise for every internal symbol. Prefer public imports from flops_agent; the installed version's __all__ is authoritative for its complete export surface.
+This is a task-oriented index of the public integration contract across Python `flops-agent` v0.4.0 (authoritative, PyPI), JavaScript / TypeScript `flops_agent_js` v0.3.0 (npm, with local v0.4.0 kernel parity updates), and Rust `flops_agent_rust` v0.3.0 (local source; not yet published on crates.io). Prefer top-level public imports (`flops_agent`, `flops_agent_js`, `flops_agent_rust`); each runtime's export list is authoritative for its exact surface.
+
+Language-level adaptations: Python keyword-only arguments map to trailing options objects in JS/TS and explicit parameters / `RuntimeBuilder` in Rust; Python `Runner` subclassing maps to `Runner` subclassing in JS/TS and `RunnerHooks` trait composition in Rust; Python `Error` event maps to `Error` in JS/TS (commonly aliased `ErrorEvent`) and `ErrorEvent` / `AgentEvent::Error` in Rust. Python v0.4.0's `flops_agent.realtime` multimodal subsystem is currently Python-only (not yet implemented in JS/TS or Rust).
 
 ## Runtime and session operations
 
@@ -15,10 +17,12 @@ This is a task-oriented index of the basic v0.2.0 integration contract, not a st
 | start(session, query=None, run_id=None, keys=None, context=None) | Returns Run immediately and executes in the background; arguments after session/query are keyword-only | engine/runtime.py:1041 |
 | ask(text, session=None) | Asynchronously yields events directly, not Delivery | engine/runtime.py:1218 |
 | await save_session(session, keys=…) | Persists edits made outside the framework | engine/runtime.py:1009 |
+| await patch_session_meta(session, patch, keys=…) | Partially updates persisted session metadata inside the serialized, cancel-shielded session I/O lane (v0.4.0) | engine/runtime.py:431 |
+| await clear_session_suspended_if(session, predicate, keys=…) | Atomically inspects and conditionally clears the persisted suspended marker under the session lock (v0.4.0) | engine/runtime.py:963 |
 | await stop_session(id, owner_id=…) | Returns target run_id or None; requests a stop without guaranteeing that a tool has already exited | engine/runtime.py:317 |
 | deliver(id, message, when="turn") | Enqueues synchronously; when is turn or step; does not create a Run | engine/runtime.py:876 |
 | await shutdown() | Interrupts active runs and returns the number handled | engine/runtime.py:1258 |
-| await recover(resume, on_gave_up=…) | Returns the number of recovery tasks scheduled asynchronously, not the number successful | engine/runtime.py:1154 |
+| await recover(resume, on_gave_up=…) | Returns the number of recovery tasks scheduled asynchronously, not the number successful (Rust: `recover` / `recover_with_on_gave_up`) | engine/runtime.py:1154 |
 
 Paths in the table are relative to `src/flops_agent/`. The product interprets context. Omitting Query means continuing from the current Session state; there is no generic regenerate=True parameter. To regenerate, first edit and persist history according to user intent.
 
@@ -46,7 +50,7 @@ Code: `src/flops_agent/engine/execution.py:62`, `:78`, `:603`, `:658`; `src/flop
 
 ### Database: conversation facts
 
-The synchronous protocol includes load_meta, load_messages, count_messages, append_messages, truncate_messages, replace_message, patch_meta, and create_session. It addresses data by session_id and owner_id; keys is a storage-defined parameter. Asynchronous framework paths offload I/O to worker threads, which backends must support.
+The synchronous protocol includes load_meta, load_messages, count_messages, append_messages, truncate_messages, replace_message, patch_meta, create_session, and optional `synchronize_session`. It addresses data by session_id and owner_id; keys is a storage-defined parameter. In Python and Rust, asynchronous framework paths offload I/O to worker/blocking threads inside a cancel-shielded per-session lane; in JS/TS, async Runtime methods await both sync and Promise-returning implementations.
 
 Code: `src/flops_agent/seams/database.py:23`. InMemoryDatabase stores only process-local data. Append, truncation, and tail rewrites do not replace precise edits to arbitrary messages in the middle of history.
 

@@ -18,7 +18,7 @@ Reference supports lookup rather than replacing procedural tutorials. Each Learn
 
 ## Version boundaries
 
-These docs use released v0.2.0 capabilities as their baseline and cross-check the local clone's implementation. A source branch can continue to evolve. Finding a new method on that branch does not prove that your installed release contains it. Compare release notes and the installed version before upgrading.
+These docs use the authoritative Python `flops-agent` v0.4.0 (published on PyPI) as their baseline alongside `flops_agent_js` v0.3.0 (published on npm, with local v0.4.0 kernel parity updates in source) and `flops_agent_rust` v0.3.0 (available from local source; not yet published on crates.io). A source branch can continue to evolve. Finding a new method on a source branch does not prove that your installed package release contains it. Compare release notes and your installed version before upgrading.
 
 Both the Changelog page and its Markdown export contain released version sections only.
 

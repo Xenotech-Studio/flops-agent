@@ -1,6 +1,6 @@
 # What is flops-agent
 
-flops-agent is a Python framework for embedding an agent runtime in your backend service. It provides the core loop of model calls, tool execution, and result feedback, along with sessions, run state, and streaming output. Connect your LLM module and business tools, start with the default loop, and add product logic through Runner, Memory, and executor interfaces.
+flops-agent is a server-side agent framework (Python authoritative reference v0.4.0, plus native JavaScript / TypeScript and Rust implementations) for embedding an agent runtime in your backend service. It provides the core loop of model calls, tool execution, and result feedback, along with sessions, run state, and streaming output. Connect your LLM module and business tools, start with the default loop, and add product logic through Runner, Memory, and executor interfaces.
 
 ## Why use it
 
@@ -11,7 +11,7 @@ flops-agent is a Python framework for embedding an agent runtime in your backend
 
 ## What it does
 
-- **Call business tools.** Supply Python functions or tool definitions with handlers to Runtime; execution results enter the session for the next model call.
+- **Call business tools.** Supply functions or tool definitions with handlers to Runtime; execution results enter the session for the next model call.
 - **Connect memory and session storage.** Agent reads and updates memory through Memory, while Session uses Database for persistence; you provide memory retrieval logic and persistent backends.
 - **Stream output and reconnect.** Runs retain events and server cursors so clients can reconnect and replay output through your product's subscription endpoint.
 - **Stop, wait, and recover.** The framework supports stop requests, waiting for user input, and restart recovery when you supply persistent storage and recovery callbacks.
@@ -22,7 +22,7 @@ Run the offline example in [Run a task in five minutes](01-quick-start.md) to ob
 
 ## Boundaries
 
-Version v0.2.0 is a public beta. The offline example demonstrates the loop; a real integration still needs an LLM module, HTTP endpoints, persistent backends, and authorization logic. Validate tool arguments, idempotency, and recovery paths. Recovery after a process restart requires persisted sessions and run records, plus product code to reconstruct the execution context; the default in-memory stores cannot provide it.
+The framework is in public beta across three language runtimes: Python `flops-agent` v0.4.0 is published on PyPI, JavaScript / TypeScript `flops_agent_js` v0.3.0 is published on npm (with local v0.4.0 kernel parity updates in source), and Rust `flops_agent_rust` v0.3.0 is available from local source (not yet published on crates.io). The offline example demonstrates the loop; a real integration still needs an LLM module, HTTP endpoints, persistent backends, and authorization logic. Validate tool arguments, idempotency, and recovery paths. Recovery after a process restart requires persisted sessions and run records, plus product code to reconstruct the execution context; the default in-memory stores cannot provide it.
 
 To centralize enterprise data or let a cloud-hosted agent call tools on employee computers and shared devices, integrate the storage interfaces and remote execution protocol. The framework provides cryptographic primitives, but your product determines storage location, key management, device connections, and access permissions. Employee privacy protections require separate product design and validation.
 
@@ -57,9 +57,9 @@ If you want to jump directly to:
 
 All paths below are relative to the flops-agent source repository.
 
-- `src/flops_agent/__init__.py:1`, `pyproject.toml:17`: the service-style agent kernel and Python version requirement.
+- `src/flops_agent/__init__.py:1`, `pyproject.toml:17`: the service-style agent kernel and Python version requirement (with 1:1 TypeScript and Rust ports in `flops_agent_js` and `flops_agent_rust`).
 - `src/flops_agent/engine/runner.py:268`, `:315`, `:523`: the agent loop, model calls, tool execution, and result feedback.
-- `src/flops_agent/engine/runtime.py:108`, `src/flops_agent/tools/registry.py:195`: model, Python tool, and executor integration.
+- `src/flops_agent/engine/runtime.py:108`, `src/flops_agent/tools/registry.py:195`: model, tool, and executor integration.
 - `src/flops_agent/engine/runner.py:1040`, `:1383`: model-input projection and policy hooks before tool execution.
 - `src/flops_agent/entities/agent.py:26`, `:62`, `:72`: the Memory protocol, recall, and post-turn updates; the product implements storage and retrieval.
 - `src/flops_agent/seams/database.py:1`: product-supplied session persistence, including storage and encryption choices.
@@ -70,4 +70,4 @@ All paths below are relative to the flops-agent source repository.
 - `src/flops_agent/tools/on_executor.py:1`: executor file and command tool names and parameter contracts; the executor must implement the handlers.
 - `src/flops_agent/crypto/__init__.py:1`, `:14`: cryptographic primitives and product-owned key, identity, and authorization boundaries.
 - `docs/01-quick-start.md:21`, `docs/sample_product/server.py:1`: the offline example needs no API key and is not a complete HTTP service.
-- `pyproject.toml:21`, `src/flops_agent/__init__.py:206`, `docs/CHANGELOG.md:23`: Beta status and the v0.2.0 version baseline.
+- `pyproject.toml`, `src/flops_agent/__init__.py`, `docs/CHANGELOG.md`: Beta status and the v0.4.0 Python baseline (with npm `flops_agent_js` 0.3.0 and Rust `flops_agent_rust` 0.3.0 source).

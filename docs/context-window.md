@@ -16,7 +16,11 @@ The default `Runner.project_messages()` returns history itself. It runs whenever
 
 ## Try it: make projection reproducible
 
-Override project_messages in a Runner and return a new list for this request. This is an integration sketch: your product must implement project_for_model; it is not a framework function.
+Override `project_messages` in a `Runner` (or `RunnerHooks::project_messages` in Rust) and return a new list for this request. This is an integration sketch: your product must implement `project_for_model`; it is not a framework function.
+
+<!-- lang-tabs -->
+<details open>
+<summary>Python</summary>
 
 ```python
 from copy import deepcopy
@@ -28,13 +32,55 @@ class ProductRunner(Runner):
         return project_for_model(history)
 ```
 
+</details>
+<details>
+<summary>JavaScript / TypeScript</summary>
+
+```js
+import { Runner } from "flops_agent_js";
+
+class ProductRunner extends Runner {
+  async project_messages() {
+    const history = structuredClone(this.messages);
+    return project_for_model(history);
+  }
+}
+```
+
+</details>
+<details>
+<summary>Rust</summary>
+
+```rust
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+use flops_agent_rust::{RunnerHooks, Session};
+
+struct ProductHooks;
+
+#[async_trait]
+impl RunnerHooks for ProductHooks {
+    async fn project_messages(
+        &self,
+        session: &Session,
+        _context: Option<&Value>,
+    ) -> Vec<Map<String, Value>> {
+        let history = session.messages.clone();
+        project_for_model(history)
+    }
+}
+```
+
+</details>
+<!-- /lang-tabs -->
+
 A projection should produce the same result for the same input. Start by shortening text fields in old tool results, retaining the corresponding calls, result ids, roles, and ordering. Do not simply take the last N messages: that can separate an assistant tool call from its tool result. A deep copy prevents edits to nested fields from modifying Session.
 
 ## Add the storage path when you need summaries
 
-`flops_agent.engine.compaction` provides components including ProjectionConfig and CompactionPolicy; CompactionStore stores summary records. Your product must still supply the model window size, the summarization model, the permitted write timing, and a persistent backend, then include summaries in request projection.
+`flops_agent.engine.compaction` (JS: `flops_agent_js/engine/compaction`; Rust: `flops_agent_rust::engine::compaction`) provides components including `ProjectionConfig` (including configurable `user_soft_trim_exempt_field`, defaulting to `"isMeta"`) and `CompactionPolicy`; `CompactionStore` stores summary records. Your product must still supply the model window size, the summarization model, the permitted write timing, and a persistent backend, then include summaries in request projection.
 
-`flops_agent.engine.stable_compaction` verifies that history covered by a summary is unchanged before each request. By default it hashes each message's model-visible fields. If your store gives every message an identity and issues a new identity whenever that message's model-visible content changes, pass `identity_field=` to `initial_state`: generations then hash identities only, verification needs no message bodies (or decryption keys), and no content-derived digest is persisted. An identity that is reused for different content defeats this check, so enforce the rule at your single write path.
+`flops_agent.engine.stable_compaction` (JS: `flops_agent_js/engine/stable_compaction`) verifies that history covered by a summary is unchanged before each request. By default it hashes each message's model-visible fields. If your store gives every message an identity and issues a new identity whenever that message's model-visible content changes, pass `identity_field=` to `initial_state`: generations then hash identities only, verification needs no message bodies (or decryption keys), and no content-derived digest is persisted. An identity that is reused for different content defeats this check, so enforce the rule at your single write path. In Rust, `flops_agent_rust::engine::compaction` and `stable_compaction` currently provide a partial core subset (basic projection, tool-protocol boundary alignment, quality gates, and Rust-local chain checks) and are **not yet wire-compatible** with Python/JS v3 stable-compaction generations or overflow summary folding.
 
 There is no automatic `Runtime(compaction=True)` switch. This article does not pretend to supply a complete summarization service: without your window and storage constraints, it cannot safely choose which history to cover. Define the covered interval, recent history to retain, summary version, and fallback view before connecting these components.
 
@@ -57,4 +103,4 @@ If you want to jump directly to:
 
 - `src/flops_agent/engine/runner.py:1040`, `:1070`: projection and request construction.
 - `src/flops_agent/engine/compaction.py:187`, `:1196`: projection configuration and compaction policy components.
-- `src/flops_agent/seams/compaction_store.py:1`: separate summary storage; this article describes only the basic interfaces already present in v0.2.0.
+- `src/flops_agent/seams/compaction_store.py:1`: separate summary storage (with matching `CompactionStore` seams in `flops_agent_js` and `flops_agent_rust`).

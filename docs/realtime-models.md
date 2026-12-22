@@ -1,5 +1,7 @@
 # Realtime Model Sessions
 
+> **SDK availability:** Currently supported in **Python (`flops-agent >= 0.4.0`, optional extra `flops-agent[realtime]`) only**. Realtime multimodal sessions (`RealtimeClient`, `RealtimeSession`, `RealtimeSessionBridge`, `OpenAIRealtimeClient`, `QwenOmniRealtimeClient`) are **not yet implemented** in `flops_agent_js` or `flops_agent_rust`.
+
 `flops_agent.realtime` provides the bidirectional client, event, history-seeding,
 and session write-back abstractions for realtime multimodal models (such as
 OpenAI Realtime and Alibaba Cloud DashScope Qwen-Omni Realtime), complementing
