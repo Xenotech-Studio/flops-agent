@@ -10,7 +10,7 @@
 |---|---|
 | How do I start, stop, subscribe to, or recover a Run? | Runtime and session operations in the [API contract](api_surface.md) |
 | What must Database or RunStore implement? | Storage and extension protocols in the [API contract](api_surface.md) |
-| How do realtime multimodal model sessions work? | [Realtime Model Sessions](realtime-models.md) (Python `>= 0.4.0` only) |
+| How do realtime multimodal model sessions work? | [Realtime Model Sessions](realtime-models.md) (Python `>= 0.4.0` on PyPI; JS/Rust local source) |
 | Why does work continue after disconnection, or why is a run handle missing? | [Diagnose failures and check limits](errors-and-limits.md) |
 | What do cursor, Run, and Session mean? | [The glossary](glossary.md) |
 | Has a change been released? | [Changelog](CHANGELOG.md) |
