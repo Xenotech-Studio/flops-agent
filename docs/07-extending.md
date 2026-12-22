@@ -12,24 +12,38 @@ Run the example for your SDK. A scripted model separates the question of whether
 <details open>
 <summary>Python</summary>
 
-Save as `tool_check.py` at the repository root and run `python tool_check.py`.
+Save as `tool_check.py` and run `python tool_check.py`.
 
 ```python
 import asyncio
-from docs.sample_product.server import ScriptedLLM
-from flops_agent import Runtime, Session, Query, ToolResult
+from flops_agent import (
+    Query, Runtime, Session, TextStreamChunk,
+    ToolCallStreamChunk, ToolResult,
+)
 
 async def get_weather(city: str) -> dict:
     """Return sample weather without contacting a real weather service."""
     return {"city": city, "forecast": "sunny"}
 
+class ScriptedToolLLM:
+    def __init__(self):
+        self._step = 0
+
+    async def acompletion(self, **kwargs):
+        self._step += 1
+        step = self._step
+        async def stream():
+            if step == 1:
+                yield ToolCallStreamChunk(
+                    index=0, id="weather-1", name="get_weather",
+                    arguments_delta='{"city": "London"}',
+                )
+            else:
+                yield TextStreamChunk(text="The sample weather is sunny.")
+        return stream()
+
 async def main():
-    llm = ScriptedLLM([
-        {"tool_calls": [{"id": "weather-1", "name": "get_weather",
-                         "arguments": {"city": "London"}}]},
-        {"content": "The sample weather is sunny."},
-    ])
-    runtime = Runtime(llm=llm, tools=[get_weather])
+    runtime = Runtime(llm=ScriptedToolLLM(), tools=[get_weather])
     session = Session("tool-demo")
     run = runtime.start(session, Query.text("What is the weather in London?"))
     async for delivery in run.subscribe():
@@ -99,7 +113,7 @@ use serde_json::{json, Map, Value};
 use flops_agent_rust::{
     AgentEvent, ChunkStream, InMemoryDatabase, LLMStreamClient, LlmError,
     Query, Runtime, StreamChunk, TextStreamChunk, ToolCallStreamChunk,
-    ToolContext, ToolRegistry,
+    ToolContext, ToolOutcome, ToolRegistry,
 };
 
 struct ScriptedToolLLM(AtomicUsize);
@@ -141,7 +155,7 @@ async fn main() {
         Some(Arc::new(|args: Map<String, Value>, _ctx: ToolContext| {
             Box::pin(async move {
                 let city = args.get("city").and_then(Value::as_str).unwrap_or("");
-                json!({"city": city, "forecast": "sunny"})
+                ToolOutcome::ok(json!({"city": city, "forecast": "sunny"}))
             })
         })),
         None, None, None,
@@ -190,6 +204,6 @@ Next, read [Implement product policy at the right extension point](customize-run
 
 ## Code evidence
 
-- `src/flops_agent/tools/schema.py:17`, `:42`: accepted tool forms and string-parameter inference.
-- `src/flops_agent/engine/runtime.py:173`: flat tools are registered in the default package.
-- `src/flops_agent/engine/runner.py:523`: tool execution, interaction, and result writeback.
+- `src/flops_agent/tools/schema.py` (`normalize_tools`, `schema_from_callable`): accepted tool forms and string-parameter inference.
+- `src/flops_agent/engine/runtime.py` (`Runtime.__init__`): flat tools are registered in the default package.
+- `src/flops_agent/engine/runner.py` (`Runner._handle_tool_call`): tool execution, interaction, and result writeback.

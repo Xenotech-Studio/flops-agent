@@ -155,7 +155,7 @@ use serde_json::{json, Map, Value};
 use flops_agent_rust::{
     Agent, AgentEvent, ChunkStream, DefaultToolExecutor, InMemoryDatabase,
     InMemoryRunStore, LLMStreamClient, LlmError, Query, Runtime, StreamChunk,
-    TextStreamChunk, ToolCallStreamChunk, ToolContext, ToolRegistry,
+    TextStreamChunk, ToolCallStreamChunk, ToolContext, ToolOutcome, ToolRegistry,
 };
 
 struct PseudoLLMStreamClient;
@@ -246,7 +246,7 @@ fn build_runtime() -> Arc<Runtime> {
         Some(Arc::new(|args: Map<String, Value>, _ctx: ToolContext| {
             Box::pin(async move {
                 let city = args.get("city").and_then(Value::as_str).unwrap_or("");
-                json!(format!("{city}: sunny"))
+                ToolOutcome::ok(json!(format!("{city}: sunny")))
             })
         })),
         None, None, None,
@@ -257,7 +257,7 @@ fn build_runtime() -> Arc<Runtime> {
         .registry(registry)
         .database(Arc::new(InMemoryDatabase::new()))
         .run_store(Arc::new(InMemoryRunStore::new()))
-        .executor(Arc::new(DefaultToolExecutor))
+        .executor(Arc::new(DefaultToolExecutor::new(None)))
         .model("scripted-model")
         .build()
 }

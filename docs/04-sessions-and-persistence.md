@@ -75,7 +75,7 @@ while let Some(delivery) = sub.next().await {
 </details>
 <!-- /lang-tabs -->
 
-The default Runner persists history at execution boundaries; normal requests do not need another whole-Session save. Call `runtime.save_session(session)` when product code edits a conversation outside the framework, or `runtime.patch_session_meta(session, patch)` for surgical metadata updates in the same serialized session I/O lane. For an edit in the middle of history, use the precise replacement interface rather than expecting a whole-session save to discover arbitrary changes.
+The default Runner persists history at execution boundaries; normal requests do not need another whole-Session save. Call `runtime.save_session(session)` when product code edits a conversation outside the framework, or `runtime.patch_session_meta(session, patch)` for surgical metadata updates in the same serialized session I/O lane (available in Python PyPI `0.4.0` and in local `flops_agent_js` / `flops_agent_rust` source; not yet in published npm `flops_agent_js@0.3.0`). For an edit in the middle of history, use the precise replacement interface rather than expecting a whole-session save to discover arbitrary changes.
 
 ## Replace memory with persistent storage
 
@@ -109,7 +109,7 @@ Next, read [Recover tasks after a restart](06-recovery.md) to verify how persist
 
 ## Code evidence
 
-- `src/flops_agent/seams/database.py:23`: the granular Database protocol.
-- `src/flops_agent/engine/runtime.py:961`, `:1009`: asynchronous loading and saving.
-- `src/flops_agent/seams/run_store.py:25`: run-log storage protocol.
-- `src/flops_agent/entities/session.py:138`: consent checks for history truncation.
+- `src/flops_agent/seams/database.py` (`Database`): the granular Database protocol.
+- `src/flops_agent/engine/runtime.py` (`Runtime.load_session`, `Runtime.save_session`, `Runtime.patch_session_meta`): asynchronous loading, saving, and metadata patching.
+- `src/flops_agent/seams/run_store.py` (`RunStore`): run-log storage protocol.
+- `src/flops_agent/entities/session.py` (`Session.truncate_after`, `Session.truncate_before`): consent checks for history truncation.

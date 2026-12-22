@@ -102,6 +102,6 @@ If you want to jump directly to:
 
 ## Code evidence
 
-- `src/flops_agent/engine/runner.py:523`, `:1383`: tool gates and default behavior; `:638`: step planning.
-- `src/flops_agent/entities/agent.py:26`, `:79`: memory protocol and asynchronous maintenance.
-- `src/flops_agent/seams/executor.py:1`, `src/flops_agent/tools/registry.py:49`: executor and context.
+- `src/flops_agent/engine/runner.py` (`Runner._handle_tool_call`, `Runner.before_tool`, `Runner.plan_step`): tool gates, default behavior, and step planning.
+- `src/flops_agent/entities/agent.py` (`Memory`, `Agent.remember`): memory protocol and asynchronous maintenance.
+- `src/flops_agent/seams/executor.py` (`ToolExecutor`), `src/flops_agent/tools/registry.py` (`ToolContext`): executor and context.

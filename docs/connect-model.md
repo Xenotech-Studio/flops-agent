@@ -268,14 +268,17 @@ export class CustomLLMStreamClient {
 <details>
 <summary>Rust</summary>
 
+Add `reqwest = { version = "0.12", features = ["json", "stream"] }`, `tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }`, and `tokio-stream = "0.1"` to `Cargo.toml` alongside `flops_agent_rust`, `futures`, `async-trait`, and `serde_json`.
+
 ```rust
+use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use flops_agent_rust::{
-    ChunkStream, LLMStreamClient, LlmError, StreamChunk,
+    ChunkStream, LLMStreamClient, LlmError, OpenAIStreamClient, StreamChunk,
     TextStreamChunk, ToolCallStreamChunk,
 };
 
@@ -308,7 +311,11 @@ impl LLMStreamClient for CustomLLMStreamClient {
             .send().await
             .map_err(|e| LlmError::Transport { exc_type: "APIConnectionError".into(), message: e.to_string() })?;
         if !resp.status().is_success() {
-            return Err(LlmError::Http { status: resp.status().as_u16(), message: "HTTP error".into() });
+            return Err(LlmError::Http {
+                status_code: resp.status().as_u16(),
+                exc_type: "HTTPStatusError".into(),
+                message: "HTTP error".into(),
+            });
         }
         let (tx, rx) = mpsc::channel(32);
         let mut bytes = resp.bytes_stream();
@@ -711,6 +718,11 @@ function build_runtime() {
 <summary>Rust</summary>
 
 ```rust
+use std::sync::Arc;
+use flops_agent_rust::{
+    Agent, DefaultToolExecutor, InMemoryDatabase, InMemoryRunStore, Runtime, ToolRegistry,
+};
+
 fn build_runtime(registry: Arc<ToolRegistry>) -> Arc<Runtime> {
     Runtime::builder()
         .agent(Agent::default())
@@ -718,7 +730,7 @@ fn build_runtime(registry: Arc<ToolRegistry>) -> Arc<Runtime> {
         .registry(registry)
         .database(Arc::new(InMemoryDatabase::new()))
         .run_store(Arc::new(InMemoryRunStore::new()))
-        .executor(Arc::new(DefaultToolExecutor))
+        .executor(Arc::new(DefaultToolExecutor::new(None)))
         .model(std::env::var("MODEL_NAME").expect("MODEL_NAME"))
         .build()
 }

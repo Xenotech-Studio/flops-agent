@@ -40,6 +40,7 @@ If you want to jump directly to:
 - [Control model input in long conversations](context-window.md) — Configure history projection and summaries.
 - [Add tools to an agent](07-extending.md) — Register business functions and verify their results.
 - [Implement product policy at the right extension point](customize-runner.md) — Choose policy hooks such as tool gates.
+- [Realtime Model Sessions](realtime-models.md) — Bidirectional realtime multimodal models (Python `>= 0.4.0` only; not yet in JS/TS or Rust).
 - [Integrate the example into a product](08-worked-example.md) — Complete the request path and check the integration.
 
 ### Details: responsibilities
@@ -57,17 +58,17 @@ If you want to jump directly to:
 
 All paths below are relative to the flops-agent source repository.
 
-- `src/flops_agent/__init__.py:1`, `pyproject.toml:17`: the service-style agent kernel and Python version requirement (with 1:1 TypeScript and Rust ports in `flops_agent_js` and `flops_agent_rust`).
-- `src/flops_agent/engine/runner.py:268`, `:315`, `:523`: the agent loop, model calls, tool execution, and result feedback.
-- `src/flops_agent/engine/runtime.py:108`, `src/flops_agent/tools/registry.py:195`: model, tool, and executor integration.
-- `src/flops_agent/engine/runner.py:1040`, `:1383`: model-input projection and policy hooks before tool execution.
-- `src/flops_agent/entities/agent.py:26`, `:62`, `:72`: the Memory protocol, recall, and post-turn updates; the product implements storage and retrieval.
-- `src/flops_agent/seams/database.py:1`: product-supplied session persistence, including storage and encryption choices.
-- `src/flops_agent/engine/runtime.py:1041`, `:336`: execution independent of subscriptions, SSE, and replay cursors.
-- `src/flops_agent/engine/execution.py:696`, `src/flops_agent/engine/runner.py:789`, `src/flops_agent/engine/runtime.py:1154`: stop requests, suspension, and recovery orchestration.
-- `docs/06-recovery.md:9`: persistent storage, recovery context, crash handling, and tool idempotency requirements.
-- `src/flops_agent/tools/dispatch.py:35`, `src/flops_agent/tools/registry.py:134`, `src/flops_agent/executor/link.py:1`: server and remote executor routing, product-owned device connections, and the result delivery protocol.
-- `src/flops_agent/tools/on_executor.py:1`: executor file and command tool names and parameter contracts; the executor must implement the handlers.
-- `src/flops_agent/crypto/__init__.py:1`, `:14`: cryptographic primitives and product-owned key, identity, and authorization boundaries.
-- `docs/01-quick-start.md:21`, `docs/sample_product/server.py:1`: the offline example needs no API key and is not a complete HTTP service.
+- `src/flops_agent/__init__.py`, `pyproject.toml`: the service-style agent kernel and Python version requirement (with 1:1 TypeScript and Rust ports in `flops_agent_js` and `flops_agent_rust`).
+- `src/flops_agent/engine/runner.py` (`Runner.run`, `Runner.run_step`, `Runner._handle_tool_call`): the agent loop, model calls, tool execution, and result feedback.
+- `src/flops_agent/engine/runtime.py` (`Runtime`), `src/flops_agent/tools/registry.py` (`ToolRegistry`): model, tool, and executor integration.
+- `src/flops_agent/engine/runner.py` (`Runner.project_messages`, `Runner.before_tool`): model-input projection and policy hooks before tool execution.
+- `src/flops_agent/entities/agent.py` (`Memory`, `Agent.recall`, `Agent.remember`): the Memory protocol, recall, and post-turn updates; the product implements storage and retrieval.
+- `src/flops_agent/seams/database.py` (`Database`): product-supplied session persistence, including storage and encryption choices.
+- `src/flops_agent/engine/runtime.py` (`Runtime.start`, `Runtime.sse_stream`): execution independent of subscriptions, SSE, and replay cursors.
+- `src/flops_agent/engine/execution.py` (`Run.stop`), `src/flops_agent/engine/runner.py` (`Runner._suspend_for`), `src/flops_agent/engine/runtime.py` (`Runtime.recover`): stop requests, suspension, and recovery orchestration.
+- `docs/06-recovery.md`: persistent storage, recovery context, crash handling, and tool idempotency requirements.
+- `src/flops_agent/tools/dispatch.py` (`dispatch_tool`), `src/flops_agent/tools/registry.py` (`ToolRouter`), `src/flops_agent/executor/link.py` (`ExecutorLink`): server and remote executor routing, product-owned device connections, and the result delivery protocol.
+- `src/flops_agent/tools/on_executor.py` (`BASIC_TOOLS`, `register_on_executor_package`): executor file and command tool names and parameter contracts; the executor must implement the handlers.
+- `src/flops_agent/crypto/__init__.py`: cryptographic primitives and product-owned key, identity, and authorization boundaries.
+- `docs/01-quick-start.md`, `docs/sample_product/server.py`: the offline example needs no API key and is not a complete HTTP service.
 - `pyproject.toml`, `src/flops_agent/__init__.py`, `docs/CHANGELOG.md`: Beta status and the v0.4.0 Python baseline (with npm `flops_agent_js` 0.3.0 and Rust `flops_agent_rust` 0.3.0 source).

@@ -6,7 +6,7 @@
 
 ## Start with the working example
 
-Run the offline command from [the five-minute guide](01-quick-start.md) again. This time, read the code with one question in mind: where does each input, tool result, and SSE frame cross a product boundary?
+Run the offline command from [the five-minute guide](01-quick-start.md) again (the repository reference demo below is written in Python `docs/sample_product/`, and the exact same product boundaries apply when embedding `flops_agent_js` in Node.js/TypeScript or `flops_agent_rust` in Rust). This time, read the code with one question in mind: where does each input, tool result, and SSE frame cross a product boundary?
 
 | Example location | What it demonstrates | What your product still implements |
 |---|---|---|
@@ -53,6 +53,6 @@ If you want to jump directly to:
 
 ## Code evidence
 
-- `docs/sample_product/server.py:172`: build_runtime; `:187`: request handler; `:200`: stopping; `:208`: recovery placeholder.
-- `docs/sample_product/server.py:69`: a simulated executor, not a real command execution service.
-- `src/flops_agent/engine/runtime.py:1041`, `:1154`: execution and recovery entry points.
+- `docs/sample_product/server.py` (`build_runtime`, `handle_chat_request`, `handle_cancel`, `on_startup`): reference request handler, stopping, and recovery placeholder.
+- `docs/sample_product/server.py` (`ExecutorAdapter`): a simulated executor, not a real command execution service.
+- `src/flops_agent/engine/runtime.py` (`Runtime.start`, `Runtime.recover`): execution and recovery entry points (mirrored in `flops_agent_js` and `flops_agent_rust`).

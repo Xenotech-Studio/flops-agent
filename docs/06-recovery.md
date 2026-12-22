@@ -110,6 +110,6 @@ If you want to jump directly to:
 
 ## Code evidence
 
-- `src/flops_agent/engine/runtime.py:1154`, `:1258`: recovery scheduling and shutdown semantics.
-- `src/flops_agent/engine/runner.py:666`: recovery planning for unfinished dispatches.
-- `src/flops_agent/tools/registry.py:49`, `:83`: execution context and dispatch records.
+- `src/flops_agent/engine/runtime.py` (`Runtime.recover`, `Runtime.shutdown`): recovery scheduling and shutdown semantics.
+- `src/flops_agent/engine/runner.py` (`Runner._plan_pending_dispatch_resume`): recovery planning for unfinished dispatches.
+- `src/flops_agent/tools/registry.py` (`ToolContext`, `ToolContext.record_dispatch`): execution context and dispatch records.

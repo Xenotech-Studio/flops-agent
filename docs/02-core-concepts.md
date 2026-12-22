@@ -44,18 +44,29 @@ Run the example below in your chosen SDK environment. It uses a deterministic of
 <details open>
 <summary>Python</summary>
 
-Save as `two_turns.py` at the repository root and run `python two_turns.py` in your virtual environment.
+Save as `two_turns.py` and run `python two_turns.py` in your virtual environment.
 
 ```python
 import asyncio
-from docs.sample_product.server import ScriptedLLM
-from flops_agent import Runtime, InMemoryDatabase, Query
+from flops_agent import Runtime, InMemoryDatabase, Query, TextStreamChunk
+
+class ScriptedLLM:
+    def __init__(self, replies):
+        self._replies = list(replies)
+        self._turn = 0
+
+    async def acompletion(self, **kwargs):
+        text = self._replies[self._turn] if self._turn < len(self._replies) else ""
+        self._turn += 1
+        async def stream():
+            yield TextStreamChunk(text=text)
+        return stream()
 
 async def main():
     runtime = Runtime(
         llm=ScriptedLLM([
-            {"content": "I have recorded your name."},
-            {"content": "Hello, Ming."},
+            "I have recorded your name.",
+            "Hello, Ming.",
         ]),
         database=InMemoryDatabase(),
     )
@@ -175,6 +186,6 @@ If you want to jump directly to:
 
 ## Code evidence
 
-- `src/flops_agent/engine/runtime.py:961`, `:1041`: loading a Session and starting a Run.
-- `src/flops_agent/engine/runner.py:315`: model and tool steps; `src/flops_agent/engine/execution.py:62`: the state set.
-- `src/flops_agent/entities/query.py:37`: Query; `src/flops_agent/entities/agent.py:39`: Agent.
+- `src/flops_agent/engine/runtime.py` (`Runtime.load_session`, `Runtime.start`): loading a Session and starting a Run.
+- `src/flops_agent/engine/runner.py` (`Runner.run_step`) and `src/flops_agent/engine/execution.py` (`RunStatus`): model/tool steps and the state set.
+- `src/flops_agent/entities/query.py` (`Query`) and `src/flops_agent/entities/agent.py` (`Agent`): input and agent entities.
