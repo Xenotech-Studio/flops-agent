@@ -4,7 +4,7 @@ By the end of this tutorial, you will have a minimal agent app: it calls a tool 
 
 ## Set up your environment
 
-Choose your SDK language below and set up a project directory. Python installs `flops-agent` (v0.4.0) from PyPI, JavaScript / TypeScript installs `flops_agent_js` (v0.3.0) from npm, and Rust references `flops_agent_rust` (v0.3.0) from local source until it is published on crates.io:
+Choose your SDK language below and set up a project directory. Python installs `flops-agent` (v0.4.0) from PyPI, Rust installs `flops_agent_rust` (v0.4.0) from crates.io, and JavaScript / TypeScript installs `flops_agent_js` (v0.3.0) from npm:
 
 <!-- lang-tabs -->
 <details open>
@@ -42,7 +42,7 @@ npm install flops_agent_js@0.3.0
 <details>
 <summary>Rust</summary>
 
-`flops_agent_rust` (v0.3.0) is not yet published on crates.io. Create a binary crate and reference a local checkout of `flops_agent_rust` in `Cargo.toml`:
+Create a binary crate and add `flops_agent_rust` (v0.4.0, published on crates.io) in `Cargo.toml`:
 
 ```toml
 [package]
@@ -51,7 +51,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-flops_agent_rust = { path = "../flops_agent_rust" }
+flops_agent_rust = "0.4.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 futures = "0.3"
 async-trait = "0.1"

@@ -40,11 +40,11 @@ npm install flops_agent_js@0.3.0
 <details>
 <summary>Rust</summary>
 
-Add `flops_agent_rust` and its async stream dependencies to `Cargo.toml` (local path until published on crates.io):
+Add `flops_agent_rust` (v0.4.0, crates.io) and its async stream dependencies to `Cargo.toml`:
 
 ```toml
 [dependencies]
-flops_agent_rust = { path = "../flops_agent_rust" }
+flops_agent_rust = "0.4.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-stream = "0.1"
 futures = "0.3"

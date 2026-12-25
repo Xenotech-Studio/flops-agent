@@ -10,7 +10,7 @@
 |---|---|
 | How do I start, stop, subscribe to, or recover a Run? | Runtime and session operations in the [API contract](api_surface.md) |
 | What must Database or RunStore implement? | Storage and extension protocols in the [API contract](api_surface.md) |
-| How do realtime multimodal model sessions work? | [Realtime Model Sessions](realtime-models.md) (Python `>= 0.4.0` on PyPI; JS/Rust local source) |
+| How do realtime multimodal model sessions work? | [Realtime Model Sessions](realtime-models.md) (Python `>= 0.4.0` on PyPI; Rust `>= 0.4.0` on crates.io; JS local source) |
 | Why does work continue after disconnection, or why is a run handle missing? | [Diagnose failures and check limits](errors-and-limits.md) |
 | What do cursor, Run, and Session mean? | [The glossary](glossary.md) |
 | Has a change been released? | [Changelog](CHANGELOG.md) |
@@ -19,7 +19,7 @@ Reference supports lookup rather than replacing procedural tutorials. Each Learn
 
 ## Version boundaries
 
-These docs use the authoritative Python `flops-agent` v0.4.0 (published on PyPI) as their baseline alongside `flops_agent_js` v0.3.0 (published on npm, with local v0.4.0 kernel parity updates in source) and `flops_agent_rust` v0.3.0 (available from local source; not yet published on crates.io). A source branch can continue to evolve. Finding a new method on a source branch does not prove that your installed package release contains it. Compare release notes and your installed version before upgrading.
+These docs use the authoritative Python `flops-agent` v0.4.0 (published on PyPI) as their baseline alongside `flops_agent_rust` v0.4.0 (published on crates.io) and `flops_agent_js` v0.3.0 (published on npm, with local v0.4.0 kernel parity updates in source). A source branch can continue to evolve. Finding a new method on a source branch does not prove that your installed package release contains it. Compare release notes and your installed version before upgrading.
 
 Both the Changelog page and its Markdown export contain released version sections only.
 
