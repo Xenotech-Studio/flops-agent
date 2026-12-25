@@ -1316,61 +1316,138 @@ def abbreviate_repeated_summary_lines(summary: str) -> str:
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class SummaryLengthPolicy:
+    """Single source of truth for summary length guidance and soft diagnostic thresholds.
+
+    Length ranges are prompt guidance and soft telemetry only; they never hard-reject a
+    non-empty summary.
+    """
+
+    soft_minimum_chars: int = 800
+    target_min_chars: int = 4_000
+    target_max_chars: int = 10_000
+
+    def __post_init__(self) -> None:
+        if self.soft_minimum_chars < 1:
+            raise ValueError("soft_minimum_chars must be >= 1")
+        if self.target_min_chars < self.soft_minimum_chars:
+            raise ValueError("target_min_chars must be >= soft_minimum_chars")
+        if self.target_max_chars < self.target_min_chars:
+            raise ValueError("target_max_chars must be >= target_min_chars")
+
+    def prompt_guidance(self, *, previous_summary_chars: int = 0) -> str:
+        base = (
+            f"LENGTH: Aim for a substantial summary — typically "
+            f"{self.target_min_chars}–{self.target_max_chars} characters for a long transcript "
+            f"(guidance only, not a hard quota; shorter concise summaries are acceptable when "
+            f"they cover the key facts). Do not abbreviate aggressively; preserve specificity "
+            f"over brevity. The downstream assistant relies entirely on this summary for "
+            f"everything older than the verbatim tail."
+        )
+        if previous_summary_chars > 0:
+            return (
+                f"{base} The previous summary was {previous_summary_chars} characters; "
+                f"preserve all still-applicable constraints, decisions, and references without "
+                f"treating its character count as a hard length quota."
+            )
+        return base
+
+
+DEFAULT_SUMMARY_LENGTH_POLICY = SummaryLengthPolicy()
+
+
+def quality_advisory_diagnostics(
+    summary_text: str,
+    transcript: str,
+    *,
+    prev_text: str = "",
+    enabled: bool = True,
+    length_policy: SummaryLengthPolicy = DEFAULT_SUMMARY_LENGTH_POLICY,
+) -> List[Dict[str, Union[str, int, float]]]:
+    """Return non-blocking quality heuristics (soft diagnostics only; never rejects)."""
+    if not enabled:
+        return []
+    clean = summary_text.strip()
+    if not clean:
+        return []
+    advisories: List[Dict[str, Union[str, int, float]]] = []
+    length = len(clean)
+    if length < length_policy.soft_minimum_chars:
+        advisories.append({
+            "code": "short_summary",
+            "summary_chars": length,
+            "soft_minimum_chars": length_policy.soft_minimum_chars,
+            "previous_summary_chars": len(prev_text),
+            "target_min_chars": length_policy.target_min_chars,
+            "target_max_chars": length_policy.target_max_chars,
+        })
+    tr_cjk = cjk_char_ratio(transcript)
+    sm_cjk = cjk_char_ratio(clean)
+    if tr_cjk > 0.30 and sm_cjk + 0.25 < tr_cjk:
+        advisories.append({
+            "code": "language_shift",
+            "transcript_cjk_ratio": tr_cjk,
+            "summary_cjk_ratio": sm_cjk,
+            "cjk_ratio_drop": tr_cjk - sm_cjk,
+            "transcript_cjk_threshold": 0.30,
+            "cjk_drop_threshold": 0.25,
+        })
+    return advisories
+
+
 def quality_gate_diagnostics(
-    summary_text: str, transcript: str, *, prev_text: str = "", enabled: bool = True
+    summary_text: str,
+    transcript: str,
+    *,
+    prev_text: str = "",
+    enabled: bool = True,
+    length_policy: SummaryLengthPolicy = DEFAULT_SUMMARY_LENGTH_POLICY,
 ) -> Optional[Dict[str, Union[str, int, float]]]:
-    """Report the first failed quality check using only codes and measurements."""
+    """Hard gate based only on objective failure: empty or whitespace-only summary.
+
+    Length heuristics and language-shift ratios are soft diagnostics reported via
+    :func:`quality_advisory_diagnostics` and do not block acceptance.
+    """
+    _ = (transcript, prev_text, length_policy)
     if not enabled:
         return None
-    length = len(summary_text)
-    if not summary_text:
-        return {"code": "empty_summary", "summary_chars": length, "minimum_chars": 1}
-
-    floor = max(800, int(0.4 * len(prev_text)))
-    if length < floor:
-        return {"code": "too_short", "summary_chars": length, "minimum_chars": floor,
-                "previous_summary_chars": len(prev_text), "base_minimum_chars": 800,
-                "previous_summary_fraction": 0.4}
-
-    tr_cjk = cjk_char_ratio(transcript)
-    sm_cjk = cjk_char_ratio(summary_text)
-    if tr_cjk > 0.30 and sm_cjk + 0.25 < tr_cjk:
-        return {"code": "language_shift", "transcript_cjk_ratio": tr_cjk,
-                "summary_cjk_ratio": sm_cjk, "cjk_ratio_drop": tr_cjk - sm_cjk,
-                "transcript_cjk_threshold": 0.30, "cjk_drop_threshold": 0.25}
-
+    clean = summary_text.strip()
+    if not clean:
+        return {"code": "empty_summary", "summary_chars": 0, "minimum_chars": 1}
     return None
 
 
 def quality_gate_check(
-    summary_text: str, transcript: str, *, prev_text: str = "", enabled: bool = True
+    summary_text: str,
+    transcript: str,
+    *,
+    prev_text: str = "",
+    enabled: bool = True,
+    length_policy: SummaryLengthPolicy = DEFAULT_SUMMARY_LENGTH_POLICY,
 ) -> Optional[str]:
-    """Compatibility entry point returning a content-free failure reason."""
-    details = quality_gate_diagnostics(summary_text, transcript, prev_text=prev_text, enabled=enabled)
+    """Compatibility entry point returning a content-free hard failure reason."""
+    details = quality_gate_diagnostics(
+        summary_text,
+        transcript,
+        prev_text=prev_text,
+        enabled=enabled,
+        length_policy=length_policy,
+    )
     if details is None:
         return None
-    code = str(details["code"])
-    if code == "too_short":
-        return f"too_short(len={details['summary_chars']}, floor={details['minimum_chars']})"
-    if code == "language_shift":
-        return (f"language_shift(transcript_cjk={details['transcript_cjk_ratio']:.2f}, "
-                f"summary_cjk={details['summary_cjk_ratio']:.2f})")
-    return code
+    return str(details["code"])
 
 
 # ---------------------------------------------------------------------------
 # Summary prompt + transcript serialization + default summarizer agent
 # ---------------------------------------------------------------------------
 
-#: A single prompt: every time, it's regenerated from scratch off the full transcript of
-#: messages[0..new_until) — the previous summary is never fed back in for a merge. This is
-#: what prevents generational decay ("the previous generation's glitches/degeneration get
-#: merged into the next one").
-FROM_SCRATCH_SUMMARY_PROMPT = """You compress a conversation transcript so another assistant can continue working seamlessly from this checkpoint.
+_FROM_SCRATCH_SUMMARY_PROMPT_TEMPLATE = """You compress a conversation transcript so another assistant can continue working seamlessly from this checkpoint.
 
 LANGUAGE: Write the summary in the SAME LANGUAGE as the bulk of the transcript. If the transcript is predominantly Chinese (Han characters), the summary MUST be in Chinese — do NOT switch to English bullet style. If mixed, follow the primary language; only use the other language inside verbatim quotes.
 
-LENGTH: Aim for a substantial summary — typically 4000–10000 characters for a long transcript. Do not abbreviate aggressively; preserve specificity over brevity. The downstream assistant relies entirely on this summary for everything older than the verbatim tail.
+{length_guidance}
 
 PRESERVE VERBATIM where they appear:
 - File paths, document IDs, URLs, model names, error strings, numeric metrics (PSNR / SSIM / sizes / counts / timestamps)
@@ -1394,6 +1471,26 @@ Transcript:
 ---
 
 Output ONLY the structured summary. No preamble. No closing remarks. Match the transcript's language."""
+
+
+def format_summary_prompt(
+    transcript: str,
+    *,
+    prev_text: str = "",
+    length_policy: SummaryLengthPolicy = DEFAULT_SUMMARY_LENGTH_POLICY,
+) -> str:
+    """Render the summary prompt using the shared length policy (previous length is a soft hint only)."""
+    return _FROM_SCRATCH_SUMMARY_PROMPT_TEMPLATE.format(
+        length_guidance=length_policy.prompt_guidance(previous_summary_chars=len(prev_text)),
+        transcript=transcript,
+    )
+
+
+#: Default prompt template kept for compatibility with ``.format(transcript=...)`` callers.
+FROM_SCRATCH_SUMMARY_PROMPT = _FROM_SCRATCH_SUMMARY_PROMPT_TEMPLATE.format(
+    length_guidance=DEFAULT_SUMMARY_LENGTH_POLICY.prompt_guidance(),
+    transcript="{transcript}",
+)
 
 #: The system-role text for ``_call_summary_llm`` (the default value used by
 #: default_summarize; can be overridden).
@@ -1953,8 +2050,12 @@ __all__ = [
     "cjk_char_ratio",
     "detect_repeated_lines",
     "abbreviate_repeated_summary_lines",
+    "SummaryLengthPolicy",
+    "DEFAULT_SUMMARY_LENGTH_POLICY",
+    "quality_advisory_diagnostics",
     "quality_gate_check",
     "quality_gate_diagnostics",
+    "format_summary_prompt",
     "FROM_SCRATCH_SUMMARY_PROMPT",
     "DEFAULT_SUMMARIZER_SYSTEM_PROMPT",
     "serialize_messages_for_summary",
