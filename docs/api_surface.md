@@ -4,9 +4,9 @@
 
 **Prerequisites:** Understanding [Session, Query, and Run](02-core-concepts.md) is recommended, but this page also supports direct lookup. **Outcome:** Choose the right public entry point and follow the code references to verify exact signatures.
 
-This is a task-oriented index of the public integration contract across Python `flops-agent` v0.4.0 (authoritative, PyPI), Rust `flops_agent_rust` v0.4.0 (crates.io), and JavaScript / TypeScript `flops_agent_js` v0.3.0 (npm, with local v0.4.0 kernel parity updates). Prefer top-level public imports (`flops_agent`, `flops_agent_js`, `flops_agent_rust`); each runtime's export list is authoritative for its exact surface.
+This is a task-oriented index of the public integration contract across Python `flops-agent` v0.4.0 (authoritative, PyPI), JavaScript / TypeScript `flops_agent_js` v0.4.0 (npm), and Rust `flops_agent_rust` v0.4.0 (crates.io). Prefer top-level public imports (`flops_agent`, `flops_agent_js`, `flops_agent_rust`); each runtime's export list is authoritative for its exact surface.
 
-Language-level adaptations: Python keyword-only arguments map to trailing options objects in JS/TS and explicit parameters / `RuntimeBuilder` in Rust; Python `Runner` subclassing maps to `Runner` subclassing in JS/TS and `RunnerHooks` trait composition in Rust; Python `Error` event maps to `Error` in JS/TS (commonly aliased `ErrorEvent`) and `ErrorEvent` / `AgentEvent::Error` in Rust. Python v0.4.0's `flops_agent.realtime` multimodal subsystem ([Realtime Model Sessions](realtime-models.md)) is available across Python (PyPI `0.4.0`), Rust (crates.io `0.4.0`), and JS/TS (`flops_agent_js` local source, not yet in npm `0.3.0`).
+Language-level adaptations: Python keyword-only arguments map to trailing options objects in JS/TS and explicit parameters / `RuntimeBuilder` in Rust; Python `Runner` subclassing maps to `Runner` subclassing in JS/TS and `RunnerHooks` trait composition in Rust; Python `Error` event maps to `Error` in JS/TS (commonly aliased `ErrorEvent`) and `ErrorEvent` / `AgentEvent::Error` in Rust. Python v0.4.0's `flops_agent.realtime` multimodal subsystem ([Realtime Model Sessions](realtime-models.md)) is available across Python (PyPI `0.4.0`), JavaScript / TypeScript (npm `0.4.0`), and Rust (crates.io `0.4.0`).
 
 ## Runtime and session operations
 
@@ -17,8 +17,8 @@ Language-level adaptations: Python keyword-only arguments map to trailing option
 | start(session, query=None, run_id=None, keys=None, context=None) | Returns Run immediately and executes in the background; arguments after session/query are keyword-only | `engine/runtime.py` (`Runtime.start`) |
 | ask(text, session=None) | Asynchronously yields events directly, not Delivery | `engine/runtime.py` (`Runtime.ask`) |
 | await save_session(session, keys=…) | Persists edits made outside the framework | `engine/runtime.py` (`Runtime.save_session`) |
-| await patch_session_meta(session, patch, keys=…) | Partially updates persisted session metadata inside the serialized, cancel-shielded session I/O lane (PyPI `0.4.0` & crates.io `0.4.0`; local JS source, not in npm `0.3.0`) | `engine/runtime.py` (`Runtime.patch_session_meta`) |
-| await clear_session_suspended_if(session, predicate, keys=…) | Atomically inspects and conditionally clears the persisted suspended marker under the session lock (PyPI `0.4.0` & crates.io `0.4.0`; local JS source, not in npm `0.3.0`) | `engine/runtime.py` (`Runtime.clear_session_suspended_if`) |
+| await patch_session_meta(session, patch, keys=…) | Partially updates persisted session metadata inside the serialized, cancel-shielded session I/O lane (PyPI `0.4.0`, npm `0.4.0`, crates.io `0.4.0`) | `engine/runtime.py` (`Runtime.patch_session_meta`) |
+| await clear_session_suspended_if(session, predicate, keys=…) | Atomically inspects and conditionally clears the persisted suspended marker under the session lock (PyPI `0.4.0`, npm `0.4.0`, crates.io `0.4.0`) | `engine/runtime.py` (`Runtime.clear_session_suspended_if`) |
 | await stop_session(id, owner_id=…) | Returns target run_id or None; requests a stop without guaranteeing that a tool has already exited | `engine/runtime.py` (`Runtime.stop_session`) |
 | deliver(id, message, when="turn") | Enqueues synchronously; when is turn or step; does not create a Run | `engine/runtime.py` (`Runtime.deliver`) |
 | await shutdown() | Interrupts active runs and returns the number handled | `engine/runtime.py` (`Runtime.shutdown`) |

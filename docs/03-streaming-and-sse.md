@@ -33,7 +33,7 @@ pip install "flops-agent==0.4.0"
 
 ```sh
 npm init -y && npm pkg set type=module
-npm install flops_agent_js@0.3.0
+npm install flops_agent_js@0.4.0
 ```
 
 </details>

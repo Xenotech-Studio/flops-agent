@@ -22,7 +22,7 @@ Run the offline example in [Run a task in five minutes](01-quick-start.md) to ob
 
 ## Boundaries
 
-The framework is in public beta across three language runtimes: Python `flops-agent` v0.4.0 is published on PyPI, Rust `flops_agent_rust` v0.4.0 is published on crates.io, and JavaScript / TypeScript `flops_agent_js` v0.3.0 is published on npm (with local v0.4.0 kernel parity updates in source). The offline example demonstrates the loop; a real integration still needs an LLM module, HTTP endpoints, persistent backends, and authorization logic. Validate tool arguments, idempotency, and recovery paths. Recovery after a process restart requires persisted sessions and run records, plus product code to reconstruct the execution context; the default in-memory stores cannot provide it.
+The framework is in public beta across three language runtimes: Python `flops-agent` v0.4.0 is published on PyPI, JavaScript / TypeScript `flops_agent_js` v0.4.0 is published on npm, and Rust `flops_agent_rust` v0.4.0 is published on crates.io. The offline example demonstrates the loop; a real integration still needs an LLM module, HTTP endpoints, persistent backends, and authorization logic. Validate tool arguments, idempotency, and recovery paths. Recovery after a process restart requires persisted sessions and run records, plus product code to reconstruct the execution context; the default in-memory stores cannot provide it.
 
 To centralize enterprise data or let a cloud-hosted agent call tools on employee computers and shared devices, integrate the storage interfaces and remote execution protocol. The framework provides cryptographic primitives, but your product determines storage location, key management, device connections, and access permissions. Employee privacy protections require separate product design and validation.
 
@@ -40,7 +40,7 @@ If you want to jump directly to:
 - [Control model input in long conversations](context-window.md) — Configure history projection and summaries.
 - [Add tools to an agent](07-extending.md) — Register business functions and verify their results.
 - [Implement product policy at the right extension point](customize-runner.md) — Choose policy hooks such as tool gates.
-- [Realtime Model Sessions](realtime-models.md) — Bidirectional realtime multimodal models (Python PyPI `0.4.0`; Rust crates.io `0.4.0`; JS/TS local source).
+- [Realtime Model Sessions](realtime-models.md) — Bidirectional realtime multimodal models (Python PyPI `0.4.0`, JS/TS npm `0.4.0`, and Rust crates.io `0.4.0`).
 - [Integrate the example into a product](08-worked-example.md) — Complete the request path and check the integration.
 
 ### Details: responsibilities
@@ -71,4 +71,4 @@ All paths below are relative to the flops-agent source repository.
 - `src/flops_agent/tools/on_executor.py` (`BASIC_TOOLS`, `register_on_executor_package`): executor file and command tool names and parameter contracts; the executor must implement the handlers.
 - `src/flops_agent/crypto/__init__.py`: cryptographic primitives and product-owned key, identity, and authorization boundaries.
 - `docs/01-quick-start.md`, `docs/sample_product/server.py`: the offline example needs no API key and is not a complete HTTP service.
-- `pyproject.toml`, `src/flops_agent/__init__.py`, `docs/CHANGELOG.md`: Beta status and the v0.4.0 Python baseline (with Rust `flops_agent_rust` 0.4.0 on crates.io and npm `flops_agent_js` 0.3.0).
+- `pyproject.toml`, `src/flops_agent/__init__.py`, `docs/CHANGELOG.md`: Beta status and the v0.4.0 Python baseline (aligned with npm `flops_agent_js` 0.4.0 and crates.io `flops_agent_rust` 0.4.0).

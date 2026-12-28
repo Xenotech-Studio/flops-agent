@@ -4,7 +4,7 @@ In [Build your first app](01-quick-start.md), `llm` was your `PseudoLLMStreamCli
 
 ## Start with the packaged LLM module
 
-Keep the setup from 01 (Python `flops-agent[providers]==0.4.0` includes `httpx`; JS `flops_agent_js@0.3.0` uses built-in `fetch`; Rust `flops_agent_rust` uses `reqwest`). `OpenAIStreamClient` is the packaged streaming Chat Completions LLM module in all three runtimes. When a provider exposes a compatible API, reuse it and change environment variables to switch providers or models.
+Keep the setup from 01 (Python `flops-agent[providers]==0.4.0` includes `httpx`; JS `flops_agent_js@0.4.0` uses built-in `fetch`; Rust `flops_agent_rust` `0.4.0` uses `reqwest`). `OpenAIStreamClient` is the packaged streaming Chat Completions LLM module in all three runtimes. When a provider exposes a compatible API, reuse it and change environment variables to switch providers or models.
 
 Inject your provider-issued key into `MODEL_API_KEY` through the runtime environment, not source code. Set the remaining configuration like this, replacing the placeholders before running:
 

@@ -1,6 +1,6 @@
 # Realtime Model Sessions
 
-> **SDK availability:** Supported across **Python (`flops-agent >= 0.4.0`, PyPI, optional extra `flops-agent[realtime]`)**, **Rust (`flops_agent_rust >= 0.4.0`, crates.io)**, and **JavaScript / TypeScript (`flops_agent_js`, local source — not yet in npm `0.3.0`)**.
+> **SDK availability:** Supported across **Python (`flops-agent >= 0.4.0`, PyPI, optional extra `flops-agent[realtime]`)**, **JavaScript / TypeScript (`flops_agent_js >= 0.4.0`, npm)**, and **Rust (`flops_agent_rust >= 0.4.0`, crates.io)**.
 
 `flops_agent.realtime` provides the bidirectional client, event, history-seeding,
 and session write-back abstractions for realtime multimodal models (such as

@@ -1,6 +1,6 @@
 # flops_agent
 
-`flops_agent` is a service-agent framework (Python authoritative reference `v0.4.0` on PyPI, native Rust `flops_agent_rust` `v0.4.0` on crates.io, and native JavaScript / TypeScript `flops_agent_js` `v0.3.0` on npm). It puts execution lifecycle, event streaming, SSE, cancellation, suspension, persistence, and restart recovery in one reusable runtime. The product layer supplies its model, storage, tools, and policy.
+`flops_agent` is a service-agent framework (Python authoritative reference `v0.4.0` on PyPI, native JavaScript / TypeScript `flops_agent_js` `v0.4.0` on npm, and native Rust `flops_agent_rust` `v0.4.0` on crates.io). It puts execution lifecycle, event streaming, SSE, cancellation, suspension, persistence, and restart recovery in one reusable runtime. The product layer supplies its model, storage, tools, and policy.
 
 Start with the [documentation index](docs/README.md) (unified Python / JS / Rust guide), then follow the [five-minute quick start](docs/01-quick-start.md).
 

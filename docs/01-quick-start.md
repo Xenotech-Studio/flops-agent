@@ -4,7 +4,7 @@ By the end of this tutorial, you will have a minimal agent app: it calls a tool 
 
 ## Set up your environment
 
-Choose your SDK language below and set up a project directory. Python installs `flops-agent` (v0.4.0) from PyPI, Rust installs `flops_agent_rust` (v0.4.0) from crates.io, and JavaScript / TypeScript installs `flops_agent_js` (v0.3.0) from npm:
+Choose your SDK language below and set up a project directory. Python installs `flops-agent` (v0.4.0) from PyPI, JavaScript / TypeScript installs `flops_agent_js` (v0.4.0) from npm, and Rust installs `flops_agent_rust` (v0.4.0) from crates.io:
 
 <!-- lang-tabs -->
 <details open>
@@ -33,7 +33,7 @@ mkdir my-first-agent
 cd my-first-agent
 npm init -y
 npm pkg set type=module
-npm install flops_agent_js@0.3.0
+npm install flops_agent_js@0.4.0
 ```
 
 `flops_agent_js` has zero runtime dependencies and uses Node's built-in `fetch` for real model calls later.
